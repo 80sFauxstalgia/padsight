@@ -358,6 +358,28 @@ code, r = api('obs/streams/prefs', {'targets': {'main': {'type': 'Twitch; DROP'}
 check('odd type refused', code == 400, (code, r))
 code, r = api('obs/streams/prefs', {'targets': {'../../x': {'type': 'Twitch'}}})
 check('odd stream key refused', code == 400, (code, r))
+
+# 8b. every supplied field must have the documented JSON type and shape (review sol-t3-ps3-r1)
+api('obs/streams/prefs', {'targets': {}, 'combos': {}})
+for name, body in [
+        ('a structured op', {'op': {'x': 'start'}, 'targets': ['main'], 'confirm': True}),
+        ('an op given as a list', {'op': ['stop'], 'targets': ['main'], 'confirm': True}),
+        ('an op given as a number', {'op': 1, 'targets': ['main'], 'confirm': True})]:
+    code, r = api('obs/streams/action', body)
+    check(name + ' is a 400, not a 500', code == 400, (code, r))
+for name, body in [
+        ('targets given as a list next to a valid combination', {'targets': ['main'], 'combos': {'Shape': ['main']}}),
+        ('combos given as text next to valid targets', {'targets': {'main': {'label': 'Shape', 'type': 'Twitch'}}, 'combos': 'Shape'}),
+        ('combos given as a list next to valid targets', {'targets': {'main': {'label': 'Shape', 'type': 'Twitch'}}, 'combos': [['main']]}),
+        ('a stream entry given as a list', {'targets': {'main': ['Shape', 'Twitch']}}),
+        ('a stream entry given as text', {'targets': {'main': 'Shape'}}),
+        ('a label given as a number', {'targets': {'main': {'label': 5, 'type': 'Twitch'}}}),
+        ('a label given as true', {'targets': {'main': {'label': True}}}),
+        ('a type given as an object', {'targets': {'main': {'label': 'Shape', 'type': {'v': 'Twitch'}}}}),
+        ('a label given as null', {'targets': {'main': {'label': None, 'type': 'Twitch'}}})]:
+    code, r = api('obs/streams/prefs', body)
+    saved = api('obs/streams')[1].get('saved', {})
+    check(name + ' is refused and saves nothing', code == 400 and not saved.get('prefs') and not saved.get('combos'), (code, r, saved))
 api('obs/streams/prefs', {'targets': {}, 'combos': {}})
 
 api('obs/connect', {'enabled': False})

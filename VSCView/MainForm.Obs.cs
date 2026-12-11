@@ -322,7 +322,7 @@ namespace VSCView
         {
             if (obs?.Status != ObsClient.ObsStatus.Connected) return ApiResponse.Error(409, "Link PadSight to OBS first");
             if (b["confirm"]?.Type != JTokenType.Boolean || !(bool)b["confirm"]) return ApiResponse.Error(400, "Starting or stopping a stream needs confirm: true");
-            string op = (string)b["op"];
+            string op = b["op"]?.Type == JTokenType.String ? (string)b["op"] : null; // checked before any conversion
             if (op != "start" && op != "stop") return ApiResponse.Error(400, "op must be start or stop");
             if (!(b["targets"] is JArray arr) || arr.Count == 0 || arr.Count > 50 || arr.Any(x => x.Type != JTokenType.String))
                 return ApiResponse.Error(400, "Choose at least one stream");
@@ -366,9 +366,12 @@ namespace VSCView
         /// <summary>POST /api/obs/streams/prefs {targets?: {key: {label, type}}, combos?: {name: [keys]}}. Replaces what it's given.</summary>
         private ApiResponse ApiObsStreamPrefs(JObject b)
         {
-            // Validate everything first; nothing is saved unless the whole request is valid.
+            // Validate everything first; nothing is saved unless the whole request is valid. A section that is
+            // supplied must have the documented shape (an object of objects with string fields), never be skipped.
             Dictionary<string, StreamPref> map = null;
             Dictionary<string, List<string>> combos = null;
+            if (b["targets"] != null && !(b["targets"] is JObject)) return ApiResponse.Error(400, "targets must be an object");
+            if (b["combos"] != null && !(b["combos"] is JObject)) return ApiResponse.Error(400, "combos must be an object");
             if (b["targets"] is JObject tp)
             {
                 map = new Dictionary<string, StreamPref>();
@@ -376,7 +379,9 @@ namespace VSCView
                 foreach (var p in tp.Properties())
                 {
                     if (!StreamKeyRx.IsMatch(p.Name)) return ApiResponse.Error(400, "Unknown stream key");
-                    string label = ((string)p.Value?["label"] ?? "").Trim(), type = ((string)p.Value?["type"] ?? "").Trim();
+                    if (!(p.Value is JObject pv) || pv.Properties().Any(f => (f.Name == "label" || f.Name == "type") && f.Value.Type != JTokenType.String))
+                        return ApiResponse.Error(400, "Each stream needs {label, type} as text");
+                    string label = ((string)pv["label"] ?? "").Trim(), type = ((string)pv["type"] ?? "").Trim();
                     if (label.Length > 40 || !StreamTargets.IsPlainText(label)) return ApiResponse.Error(400, "Keep stream names to 40 plain characters");
                     if (type.Length > 0 && !StreamTypeRx.IsMatch(type)) return ApiResponse.Error(400, "Use a short word for the type, e.g. Twitch");
                     if (label.Length > 0 || type.Length > 0) map[p.Name] = new StreamPref { Label = label.Length > 0 ? label : null, Type = type.Length > 0 ? type : null };
