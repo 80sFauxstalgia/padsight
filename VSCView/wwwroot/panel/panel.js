@@ -579,19 +579,21 @@
     const ticked = new Set($$('#streamList [data-ssel]:checked').map(x => x.dataset.ssel));
     const kind = { main: 'OBS', mrtmp: 'MULTI-RTMP', aitum: 'AITUM' };
     const busy = startLocked() ? 'disabled' : '';
-    $('#streamList').innerHTML = streams.targets.map(t => {
+    // The type is free text (the app takes any short word, e.g. "Podcast"); the list only suggests the usual ones
+    // and every type already saved.
+    const typeChoices = [...new Set([...STREAM_TYPES, ...Object.values(streams.saved?.prefs || {}).map(p => p.Type).filter(Boolean)])];
+    $('#streamList').innerHTML = `<datalist id="streamTypeList">${typeChoices.map(x => `<option value="${esc(x)}">`).join('')}</datalist>` + (streams.targets.map(t => {
       const p = streamPref(t.key), type = p.Type || '', name = esc(streamLabel(t));
-      const types = [...new Set([...STREAM_TYPES, ...(type ? [type] : [])])];
       return `<div class="row spread stream-row" data-skey="${esc(t.key)}">
         <label class="row"><input type="checkbox" data-ssel="${esc(t.key)}" ${ticked.has(t.key) ? 'checked' : ''} aria-label="Tick ${name}">
           <span class="tag">${kind[t.kind] || ''}</span><span data-sstatus>${rowStatus(t)}</span>${t.note ? ` <span class="tag">${esc(t.note.toUpperCase())}</span>` : ''}</label>
         <div class="row">
           <input type="text" data-sfield="label" maxlength="40" value="${esc(p.Label || '')}" placeholder="${name}" aria-label="Name for ${name}">
-          <select data-sfield="type" aria-label="Type for ${name}"><option value="">No type</option>${types.map(x => `<option ${x === type ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select>
+          <input type="text" data-sfield="type" maxlength="24" list="streamTypeList" value="${esc(type)}" placeholder="Type, e.g. Twitch" aria-label="Type for ${name} (your own word, or pick one)">
           <button class="btn small" type="button" data-act="stream-one" data-op="start" data-key="${esc(t.key)}" aria-label="Start ${name}" ${busy || (t.active === true && !streamsError ? 'disabled' : '')}>Start</button>
           <button class="btn small" type="button" data-act="stream-one" data-op="stop" data-key="${esc(t.key)}" aria-label="Stop ${name}">Stop</button>
         </div></div>`;
-    }).join('') || '<p class="small">No streams found.</p>';
+    }).join('') || '<p class="small">No streams found.</p>');
 
     const types = [...new Set(streams.targets.map(t => streamPref(t.key).Type).filter(Boolean))].sort();
     const combos = Object.entries(streams.saved?.combos || {});
@@ -750,7 +752,7 @@
   async function saveStreamPrefs(combos) {
     const targets = Object.assign({}, streams?.saved?.prefs || {});
     for (const row of $$('#streamList [data-skey]')) {
-      targets[row.dataset.skey] = { label: $('[data-sfield="label"]', row).value.trim(), type: $('[data-sfield="type"]', row).value };
+      targets[row.dataset.skey] = { label: $('[data-sfield="label"]', row).value.trim(), type: $('[data-sfield="type"]', row).value.trim() };
     }
     const body = { targets: Object.fromEntries(Object.entries(targets).map(([k, v]) => [k, { label: v.label ?? v.Label ?? '', type: v.type ?? v.Type ?? '' }])) };
     if (combos) body.combos = combos;

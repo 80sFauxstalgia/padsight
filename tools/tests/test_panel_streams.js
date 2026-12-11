@@ -97,6 +97,26 @@ const T = (key, active) => ({ key, kind: key === 'main' ? 'main' : key.split(':'
   env.document.activeElement = null;
 }
 
+// ---------------------------------------------------------------- custom stream type (finding: no way to enter one)
+{
+  const list = { _html: null, contains: () => false };
+  Object.defineProperty(list, 'innerHTML', { get() { return this._html || ''; }, set(v) { this._html = v; } });
+  const any = () => ({ className: '', textContent: '', innerHTML: '' });
+  const prefs = { main: { Type: 'Podcast' }, 'aitum:Kick': { Type: 'Kick' } };
+  const env = {
+    streams: { targets: [T('main', false), T('aitum:Kick', false)], saved: { prefs, combos: {} }, multiRtmp: false, aitum: true },
+    streamsError: null, busyStart: null, stopsRunning: 0, lastSig: {}, document: { activeElement: null },
+    $: sel => sel === '#streamList' ? list : any(), $$: () => [],
+    esc: v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])),
+    streamPref: k => prefs[k] || {}, streamLabel: t => t.key, rowStatus: () => '', startLocked: () => false,
+    setText: () => {}, updateStreamLines: () => {}, updateStreamsInPlace: () => {}, STREAM_TYPES: ['Twitch', 'YouTube', 'Kick', 'Other'],
+  };
+  load('renderStreams', env)(true);
+  const html = list._html || '';
+  check('the type field takes free text', /<input type="text" data-sfield="type"[^>]*list="streamTypeList"[^>]*value="Podcast"/.test(html) && !/<select data-sfield="type"/.test(html), html.slice(0, 300));
+  check('the suggestions hold the usual types and every saved one', /<datalist id="streamTypeList">/.test(html) && html.includes('<option value="Twitch">') && html.includes('<option value="Podcast">'), html.slice(0, 300));
+}
+
 // ---------------------------------------------------------------- combination copies (finding: names can disappear)
 {
   const withC = load('combosWith', {}), without = load('combosWithout', {});
