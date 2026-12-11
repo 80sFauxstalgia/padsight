@@ -911,8 +911,8 @@
     },
     'obs-output': async b => {
       let o = state?.obs;
-      if (!o || o.status !== 'Connected' || obsOutBusy) return;
       const key = b.dataset.key;
+      if (!o || o.status !== 'Connected' || obsOutBusy || (key === 'all' ? Object.keys(obsOutWait).length : obsOutWait[key])) return;
       const keys = key === 'all' ? OBS_OUTPUTS.map(x => x[0]) : [key];
       const target = key === 'all' ? !OBS_OUTPUTS.some(x => o[x[0]]) : !o[key];
       const body = {};
@@ -983,7 +983,8 @@
       e.preventDefault();
       const r = ACTIONS[b.dataset.act](b, e);
       // Calls that wait on the app (switching controller, loading a theme) show as busy until they finish.
-      if (r && typeof r.then === 'function' && b.tagName === 'BUTTON') {
+      // The OBS outputs card owns its buttons' disabled state (it renders it from OBS's state), so not there.
+      if (r && typeof r.then === 'function' && b.tagName === 'BUTTON' && !b.closest('#obsOutputs')) {
         b.disabled = true;
         r.finally(() => { b.disabled = false; });
       }
