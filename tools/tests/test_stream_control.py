@@ -338,6 +338,25 @@ check('a "not active" refusal is not read as already off when the state is unkno
 control('/aitummode?m=ok&refuse=0&answer=plain')
 control('/outputlist?fail=0')
 
+# 7j2. corpus for the "not running" reading of a refused stop (StreamTargets.SaysNotRunning). Kick is off in OBS's
+# output list here, so only the refusal's wording decides between "Already off" and a reported failure.
+import urllib.parse
+MUST_MATCH = ['output is not running', 'Output is NOT RUNNING', "The output isn't running", 'not active', 'output not started',
+              'Stream not running.', 'Error: output is not active', 'kick: not started yet', 'NOT RUNNING',
+              "That output isn't running right now", 'Output was not started', 'output not active (code 3)']
+MUST_NOT_MATCH = ['stop refused (mock)', 'output is running', 'output is active', 'output is starting', 'permission denied',
+                  'unknown output', 'output inactive', 'not responding', "isn't ready", 'output is stopping',
+                  'not found', 'started', 'runner not available', 'activation failed']
+for text in MUST_MATCH + MUST_NOT_MATCH:
+    control('/aitummode?m=ok&refuse=1&answer=text&text=' + urllib.parse.quote(text))
+    code, r = api('obs/streams/action', {'op': 'stop', 'targets': ['aitum:Kick'], 'confirm': True})
+    res = r['results'][0] if code == 200 else {}
+    if text in MUST_MATCH:
+        check('refusal %r of an off output reads as already off' % text, res.get('ok') is True and res.get('notice') is True, r)
+    else:
+        check('refusal %r is reported as a failure' % text, res.get('ok') is False and res.get('message') == 'Aitum refused: ' + text, r)
+control('/aitummode?m=ok&refuse=0&answer=plain')
+
 # 7k. OBS's own "Already off" stays on the status line
 code, r = api('obs/streams/action', {'op': 'stop', 'targets': ['main'], 'confirm': True})
 res = r['results'][0] if code == 200 else {}

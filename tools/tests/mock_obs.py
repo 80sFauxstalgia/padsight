@@ -226,7 +226,8 @@ def handle_request(rtype, data):
                     del state['aitum_live_at'][n]      # still connecting: stopping cancels it
                 elif state['aitum_refuse']:
                     err = {'objerr': {'code': 5}, 'hostile': 'stop' + chr(0x202E) + chr(10) + 'refused',
-                           'notactive': 'output is not active', 'long': 'y' * 5000}.get(state['aitum_answer'], 'stop refused (mock)')
+                           'notactive': 'output is not active', 'long': 'y' * 5000,
+                           'text': state.get('aitum_text')}.get(state['aitum_answer'], 'stop refused (mock)')
                     out['responseData'] = {'success': False, 'error': err}
                     return True, out
                 elif state['aitum'][n]:
@@ -420,6 +421,7 @@ async def control_handler(reader, writer):
         state['aitum_mode'] = q.get('m', 'ok')
         state['aitum_refuse'] = q.get('refuse') == '1'
         state['aitum_answer'] = q.get('answer', 'plain')
+        state['aitum_text'] = q.get('text', '')
     elif u.path == '/startmode':
         state['start_mode'] = q.get('m', 'ok')
         state['slow_after'] = float(q.get('after', '3'))
