@@ -1,0 +1,71 @@
+// Unit checks for the Streams card's pure helpers in VSCView/wwwroot/panel/panel.js, without a browser.
+// Each helper is cut out of panel.js by name and run with the state it reads passed in, so the test runs the
+// shipped code, not a copy. Usage: node tools/tests/test_panel_streams.js   (Node 16+, no packages)
+'use strict';
+const fs = require('fs');
+const path = require('path');
+
+const src = fs.readFileSync(path.join(__dirname, '..', '..', 'VSCView', 'wwwroot', 'panel', 'panel.js'), 'utf8');
+const failures = [];
+function check(name, ok, detail) {
+  console.log((ok ? 'PASS ' : 'FAIL ') + name + (!ok && detail !== undefined ? '  -- ' + JSON.stringify(detail) : ''));
+  if (!ok) failures.push(name);
+}
+
+// The source of `function <name>(...) {...}` in panel.js (brace-matched; the helpers hold no braces in strings).
+function cut(name) {
+  const start = src.indexOf('function ' + name + '(');
+  if (start < 0) throw new Error('panel.js has no function ' + name);
+  let depth = 0;
+  for (let i = src.indexOf('{', start); i < src.length; i++) {
+    if (src[i] === '{') depth++;
+    else if (src[i] === '}' && --depth === 0) return src.slice(start, i + 1);
+  }
+  throw new Error('unbalanced ' + name);
+}
+// Builds the helper with the named free variables bound to the given values.
+function load(name, env) {
+  const names = Object.keys(env);
+  return new Function(...names, cut(name) + '\nreturn ' + name + ';')(...names.map(n => env[n]));
+}
+
+// ---------------------------------------------------------------- scopeKeys (review sol-t3-ps3-r1, finding 1)
+function scope(streams, seen) {
+  const streamPref = key => (streams.saved.prefs || {})[key] || {};
+  return load('scopeKeys', { streams, seenKeys: new Set(seen || []), streamPref });
+}
+const T = (key, active) => ({ key, kind: key === 'main' ? 'main' : key.split(':')[0], name: key, active });
+{
+  // Main was LIVE at the last refresh and has since stopped: Start all still asks for it.
+  const s = { targets: [T('main', true), T('aitum:Kick', false), T('mrtmp:1001', null)], saved: { prefs: {}, combos: {} } };
+  const k = scope(s)('start', 'all');
+  check('Start all keeps a stream that last showed as live', k.includes('main') && k.length === 3, k);
+  s.saved.prefs = { main: { Type: 'Twitch' }, 'aitum:Kick': { Type: 'Twitch' } };
+  const t = scope(s)('start', 'type:Twitch');
+  check('Start by type keeps a stream that last showed as live', t.length === 2 && t.includes('main'), t);
+}
+{
+  // A combination keeps its saved keys, even ones the last refresh didn't list (a renamed Aitum output).
+  const s = { targets: [T('main', true)], saved: { prefs: {}, combos: { Weekend: ['main', 'aitum:Old name'], Gone: ['aitum:Old name'] } } };
+  const f = scope(s);
+  const w = f('stop', 'combo:Weekend');
+  check('a combination stop sends every saved key', w.length === 2 && w.includes('aitum:Old name'), w);
+  check('a combination start sends every saved key too', f('start', 'combo:Weekend').length === 2, f('start', 'combo:Weekend'));
+  const g = f('stop', 'combo:Gone');
+  check('a combination with only missing keys is not empty', g.length === 1 && g[0] === 'aitum:Old name', g);
+  check('an unknown combination name gives nothing', f('stop', 'combo:Nope').length === 0);
+  check('an inherited name is not a combination', f('stop', 'combo:constructor').length === 0 && f('stop', 'combo:toString').length === 0);
+}
+{
+  // A refresh that missed a plugin can't shrink Stop all or Stop by type.
+  const s = { targets: [T('main', true)], saved: { prefs: { 'aitum:Kick': { Type: 'Kick' }, main: { Type: 'Twitch' } }, combos: {} } };
+  const f = scope(s, ['main', 'aitum:Kick', 'mrtmp:1001']);
+  const all = f('stop', 'all');
+  check('Stop all covers every stream seen on this connection', all.length === 3 && all.includes('aitum:Kick') && all.includes('mrtmp:1001'), all);
+  const kick = f('stop', 'type:Kick');
+  check('Stop by type covers a typed stream the last refresh missed', kick.length === 1 && kick[0] === 'aitum:Kick', kick);
+  check('Start all sends what is listed now', JSON.stringify(f('start', 'all')) === '["main"]', f('start', 'all'));
+}
+
+console.log('\n' + failures.length + ' failure(s)');
+process.exit(failures.length ? 1 : 0);

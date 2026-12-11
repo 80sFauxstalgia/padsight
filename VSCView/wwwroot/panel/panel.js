@@ -492,6 +492,7 @@
   let streamsError = null;     // set when the last refresh failed: every state shown is then unknown
   let busyStart = null, stopsRunning = 0; // a start / the stops in flight; only Start buttons are disabled
   let streamNotice = null, noticeTimer = null; // the last action's warnings and failures, kept on screen ~20 s
+  let seenKeys = new Set(), seenConnection = null; // every stream listed on this OBS connection since the page opened
   const STREAM_TYPES = ['Twitch', 'YouTube', 'Kick', 'Other'];
 
   async function loadStreams(force) {
@@ -500,6 +501,8 @@
     try {
       streams = await api('obs/streams');
       streamsAt = Date.now(); streamsVersion = streams.version; streamsError = null;
+      if (streams.connection !== seenConnection) { seenKeys = new Set(); seenConnection = streams.connection; }
+      for (const t of streams.targets) seenKeys.add(t.key);
     } catch (e) {
       streamsAt = Date.now();
       streamsError = 'Can’t reach OBS. Check that OBS is open and linked, then Refresh.';
@@ -606,16 +609,19 @@
     updateStreamLines();
   }
 
+  // The keys the user asked for, and nothing dropped on the panel's (possibly stale) view: the app re-checks OBS and
+  // decides what is already live, already off or missing, and reports each one. A combination sends its saved keys as
+  // they are. A stop of "all" or of a type also covers every stream listed on this OBS connection since the page
+  // opened, so a refresh that missed a plugin can't shrink it.
   function scopeKeys(op, scope) {
-    let list = streams.targets;
-    if (scope.startsWith('type:')) list = list.filter(t => streamPref(t.key).Type === scope.slice(5));
-    else if (scope.startsWith('combo:')) {
-      const keys = (streams.saved.combos || {})[scope.slice(6)] || [];
-      list = list.filter(t => keys.includes(t.key));
+    if (scope.startsWith('combo:')) {
+      const combos = streams.saved.combos || {}, name = scope.slice(6);
+      return Object.prototype.hasOwnProperty.call(combos, name) ? [...new Set(combos[name])] : [];
     }
-    // A stop sends every stream in scope (the app re-checks OBS and skips what is really off); a start skips what
-    // already shows as live.
-    return (op === 'stop' ? list : list.filter(t => t.active !== true)).map(t => t.key);
+    const listed = streams.targets.map(t => t.key);
+    let keys = op === 'stop' ? [...new Set([...listed, ...seenKeys])] : listed;
+    if (scope.startsWith('type:')) keys = keys.filter(k => streamPref(k).Type === scope.slice(5));
+    return keys;
   }
 
   // In-page confirm dialog for the whole panel (window.confirm may be suppressed inside an OBS dock).
@@ -690,17 +696,18 @@
 
   async function streamAction(op, keys) {
     if (op === 'start' && startLocked()) return;   // a Stop is always allowed; the app runs it after any start
-    if (!keys.length) { toast(op === 'start' ? 'Those streams are already live' : 'No streams to stop'); return; }
+    if (!keys.length) { toast('No streams in that group'); return; }
     // The list shown comes from one OBS connection; the app runs the action on that connection or not at all.
     const connection = streams.connection;
     // Each item names its kind (OBS's own stream too, whatever its saved name), so an Aitum output called
     // "OBS stream" can't pass for OBS's own stream, nor a renamed OBS stream for a plugin target.
     const items = keys.map(k => {
       const t = streams.targets.find(x => x.key === k);
-      return !t ? k : `${streamLabel(t)} (${t.kind === 'main' ? 'OBS’s own stream' : KIND_LABEL[t.kind]})`;
+      if (!t) return `${streamPref(k).Label || k} (not listed by OBS right now: the app checks it again and reports it)`;
+      return `${streamLabel(t)} (${t.kind === 'main' ? 'OBS’s own stream' : KIND_LABEL[t.kind]})`;
     });
     const ok = await askConfirm(op === 'start'
-      ? { title: 'Start these streams?', items, note: 'This puts these streams live.', okText: 'Start now' }
+      ? { title: 'Start these streams?', items, note: 'This puts these streams live. Any already live are left as they are.', okText: 'Start now' }
       : { title: 'Stop these streams?', items, note: 'This ends those broadcasts. Streams already off are skipped.', okText: 'Stop now', danger: true });
     if (!ok) return;
     const main = streams.targets.find(t => t.key === 'main');
@@ -1114,7 +1121,7 @@
       catch (e) { toast(e.message); }
     },
     'streams-refresh': () => loadStreams(true),
-    'stream-one': b => streamAction(b.dataset.op, scopeKeys(b.dataset.op, 'all').filter(k => k === b.dataset.key)),
+    'stream-one': b => streamAction(b.dataset.op, [b.dataset.key]),   // the row's own key, even if a refresh dropped it
     'stream-bulk': b => streamAction(b.dataset.op, scopeKeys(b.dataset.op, b.dataset.scope)),
     'combo-save': async () => {
       const name = $('#comboName').value.trim();
