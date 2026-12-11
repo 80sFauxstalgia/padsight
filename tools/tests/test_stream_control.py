@@ -421,7 +421,8 @@ code, r = api('obs/streams')
 check('the stream list names its OBS connection', code == 200 and isinstance(r.get('connection'), int) and r['connection'] == conn() and conn() > 0, (r.get('connection'), conn()))
 api('obs/streams/action', {'op': 'start', 'targets': ['main'], 'confirm': True})
 for name, value in [('without the connection', OMIT), ('with the connection as text', str(conn())), ('with a fractional connection', conn() + 0.5),
-                    ('with the connection as true', True), ('with connection 0', 0), ('with a negative connection', -1)]:
+                    ('with the connection as true', True), ('with connection 0', 0), ('with a negative connection', -1),
+                    ('with a connection past 32 bits', 2 ** 40), ('with a connection past 64 bits', 10 ** 30), ('with a connection list', [conn()])]:
     mark = len(calls())
     code, r = api('obs/streams/action', {'op': 'stop', 'targets': ['main'], 'confirm': True, 'connection': value})
     check('an action ' + name + ' is refused before anything is sent', code == 400 and calls()[mark:] == [], (code, r, calls()[mark:]))

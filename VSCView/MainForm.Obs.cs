@@ -331,9 +331,10 @@ namespace VSCView
             if (op != "start" && op != "stop") return ApiResponse.Error(400, "op must be start or stop");
             if (!(b["targets"] is JArray arr) || arr.Count == 0 || arr.Count > 50 || arr.Any(x => x.Type != JTokenType.String))
                 return ApiResponse.Error(400, "Choose at least one stream");
-            if (b["connection"]?.Type != JTokenType.Integer || (long)b["connection"] < 1 || (long)b["connection"] > int.MaxValue)
+            // An integer too big for a long arrives as a BigInteger: it fails the "is long" check instead of throwing.
+            if (!(b["connection"] is JValue cv && cv.Type == JTokenType.Integer && cv.Value is long cl && cl >= 1 && cl <= int.MaxValue))
                 return ApiResponse.Error(400, "connection must be the OBS connection the streams were listed on");
-            int conn = (int)b["connection"];
+            int conn = (int)cl;
             var keys = arr.Select(x => (string)x).Distinct().ToList();
             if (keys.Any(k => !StreamKeyRx.IsMatch(k))) return ApiResponse.Error(400, "Unknown stream key");
             // A Stop waits longer than the worst-case Start (a 45 s deadline for discovery and the plugin starts, plus at
