@@ -38,14 +38,22 @@ def api(path, body=None):
 
 
 def raw_post(path, body, headers):
-    """POST exactly these headers (http.client adds no Content-Type, unlike urllib), so a test can leave out the key
-    or the Content-Type, or send another Origin / Content-Type."""
+    """For requests the guards must refuse: POST exactly these headers (http.client adds no Content-Type, unlike
+    urllib) and a Content-Length, but hold back the body. The guards answer before reading a body and then close;
+    a body still in flight at that close turns it into a reset that can eat the answer. A request that gets past
+    the guards waits for its body and times out here, which the caller's check reports as a failure (code 0)."""
     u = urllib.parse.urlsplit(a.panel)
-    c = http.client.HTTPConnection(u.hostname, u.port, timeout=10)
+    c = http.client.HTTPConnection(u.hostname, u.port, timeout=5)
     try:
-        c.request('POST', '/api/' + path, body=body, headers=headers)
+        c.putrequest('POST', '/api/' + path, skip_accept_encoding=True)
+        for k, v in headers.items():
+            c.putheader(k, v)
+        c.putheader('Content-Length', str(len(body)))
+        c.endheaders()
         r = c.getresponse()
         return r.status, json.loads(r.read() or b'{}')
+    except (TimeoutError, OSError) as e:
+        return 0, {'error': repr(e)}
     finally:
         c.close()
 
