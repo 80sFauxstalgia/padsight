@@ -909,16 +909,24 @@
       if (!confirm('Forget the saved OBS password?')) return;
       try { const r = await api('obs/connect', { forgetPassword: true, enabled: false }); state.obs = r.obs; render(); toast('Password removed'); } catch (e) { toast(e.message); }
     },
-    'obs-output': b => {
-      const o = state?.obs;
+    'obs-output': async b => {
+      let o = state?.obs;
       if (!o || o.status !== 'Connected' || obsOutBusy) return;
       const key = b.dataset.key;
       const keys = key === 'all' ? OBS_OUTPUTS.map(x => x[0]) : [key];
       const target = key === 'all' ? !OBS_OUTPUTS.some(x => o[x[0]]) : !o[key];
       const body = {};
       for (const k of keys) body[k] = target;
-      // Starting something while another output is already running must never surprise.
-      const running = OBS_OUTPUTS.filter(x => o[x[0]]);
+      if (target) {
+        // Before starting anything, catch up with changes made in OBS itself since the last poll.
+        obsOutBusy = true; updateObsOutputsCard();
+        try { state.obs = (await api('state')).obs; } catch (e) { toast(e.message); return; }
+        finally { obsOutBusy = false; updateObsOutputsCard(); }
+        o = state.obs;
+        if (o.status !== 'Connected' || (key !== 'all' && o[key])) return; // gone, or already started in OBS
+      }
+      // Starting something while another output is already running, or still starting, must never surprise.
+      const running = OBS_OUTPUTS.filter(x => (key === 'all' || x[0] !== key) && (o[x[0]] || obsOutWait[x[0]]?.target === true));
       if (target && running.length) {
         const names = running.map(x => x[2]);
         const what = key === 'all' ? 'start the rest too' : `start ${OBS_OUTPUTS.find(x => x[0] === key)[1].toLowerCase()} too`;
