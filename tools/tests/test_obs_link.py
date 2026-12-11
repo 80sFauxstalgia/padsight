@@ -315,14 +315,58 @@ control('/fail')
 # An OBS build without a virtual camera: the status question itself is refused (like a very old OBS).
 control('/reset')
 wait_for(lambda s: not s['streaming'], 'reset for old obs')
-control('/fail?type=GetVirtualcamStatus&code=500&comment=no%20virtual%20camera%20in%20this%20build')
+control('/fail?type=GetVirtualcamStatus&code=604&comment=VirtualCam%20is%20not%20available.')
 code, r = api('obs/outputs', {'streaming': True, 'virtualcam': False})
 check('outputs: a virtualcam stop where OBS has none is skipped, not a 502',
       code == 200 and r.get('applied') == ['streaming'] and sent() == ['StartStream'], (code, r, sent()))
-control('/fail?type=StartVirtualcam&code=500&comment=no%20virtual%20camera%20in%20this%20build')
+control('/fail?type=StartVirtualcam&code=604&comment=VirtualCam%20is%20not%20available.')
 code, r = api('obs/outputs', {'virtualcam': True})
 check('outputs: a virtualcam start where OBS has none fails naming StartVirtualcam',
       code == 502 and 'StartVirtualcam' in r.get('error', '') and r.get('applied') == [], (code, r))
+control('/fail')
+
+# A failed status read is unknown, never "off" (review r1 P1): no skip, no 200, nothing sent, OBS's error in a 502.
+control('/reset')
+wait_for(lambda s: not s['streaming'], 'reset for failed reads')
+api('obs/outputs', {'streaming': True, 'virtualcam': True})
+wait_for(lambda s: s['streaming'] and s['virtualcam'], 'stream + virtualcam on')
+for rtype in ('GetVirtualcamStatus', 'GetStreamStatus'):
+    control('/fail?type=%s&code=500&comment=status%%20read%%20failed' % rtype)
+    n = len(control('/state')['requests'])
+    code, r = api('obs/outputs', {'streaming': False, 'recording': False, 'virtualcam': False})
+    sent_now = [x for x in control('/state')['requests'][n:] if x in OUT_REQ]
+    check('outputs: a failed %s is a 502 with the OBS error, not a skip' % rtype,
+          code == 502 and 'status read failed' in r.get('error', '') and rtype in r.get('error', ''), (code, r))
+    check('outputs: after a failed %s nothing after it is sent' % rtype,
+          (rtype == 'GetVirtualcamStatus' and sent_now == ['StopStream'] and r.get('applied') == ['streaming'])
+          or (rtype == 'GetStreamStatus' and sent_now == [] and r.get('applied') == []), (sent_now, r))
+    control('/fail')
+    if rtype == 'GetVirtualcamStatus':
+        st = control('/state')
+        check('outputs: the camera whose read failed is still on (not reported done)', st['virtualcam'] is True, st)
+        api('obs/outputs', {'streaming': True})
+        wait_for(lambda s: s['streaming'], 'stream back on')
+
+# The initial refresh: a failed camera read never publishes "off" or "Connected"; a camera-less OBS does connect.
+api('obs/outputs', {'streaming': False, 'virtualcam': False})
+wait_for(lambda s: not s['streaming'] and not s['virtualcam'], 'off before refresh tests')
+control('/fail?type=GetVirtualcamStatus&code=500&comment=busy')
+api('obs/connect', {'enabled': False})
+wait_for(lambda s: s['status'] == 'Off', 'off for refresh test')
+api('obs/connect', {'enabled': True, 'host': '127.0.0.1', 'port': a.mock_port, 'password': 'testpass'})
+time.sleep(4)
+code, s = api('state')
+check('refresh: a failed GetVirtualcamStatus does not report Connected', s['obs']['status'] != 'Connected', s['obs'])
+check('refresh: ... and says why', 'GetVirtualcamStatus' in (s['obs'].get('error') or ''), s['obs'])
+control('/fail')
+s = wait_for(lambda s: s['status'] == 'Connected', 'connected once the read works', timeout=20)
+check('refresh: connects once the camera read works', s['status'] == 'Connected', s)
+control('/fail?type=GetVirtualcamStatus&code=604&comment=VirtualCam%20is%20not%20available.')
+api('obs/connect', {'enabled': False})
+wait_for(lambda s: s['status'] == 'Off', 'off for camera-less refresh')
+api('obs/connect', {'enabled': True, 'host': '127.0.0.1', 'port': a.mock_port, 'password': 'testpass'})
+s = wait_for(lambda s: s['status'] == 'Connected', 'camera-less OBS connects', timeout=20)
+check('refresh: an OBS without a virtual camera connects, camera off', s['status'] == 'Connected' and s['virtualcam'] is False, s)
 control('/fail')
 
 # Stop everything that runs; outputs that are already off are not asked again.

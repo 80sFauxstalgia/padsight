@@ -183,17 +183,29 @@ namespace VSCView.Obs
             {
                 JObject scene = await RequestAsync("GetCurrentProgramScene").ConfigureAwait(false);
                 ProgramScene = (string)scene?["currentProgramSceneName"] ?? (string)scene?["sceneName"];
-                JObject stream = await RequestAsync("GetStreamStatus").ConfigureAwait(false);
-                JObject record = await RequestAsync("GetRecordStatus").ConfigureAwait(false);
-                Streaming = (bool?)stream?["outputActive"] ?? false;
-                Recording = (bool?)record?["outputActive"] ?? false;
-                try { Virtualcam = (bool?)(await RequestAsync("GetVirtualcamStatus").ConfigureAwait(false))?["outputActive"] ?? false; }
-                catch (Exception) { Virtualcam = false; } // older OBS builds without a virtual camera, or a slow answer: never skip the events below
+                bool streaming = OutputActive(await RequestAsync("GetStreamStatus").ConfigureAwait(false), "GetStreamStatus");
+                bool recording = OutputActive(await RequestAsync("GetRecordStatus").ConfigureAwait(false), "GetRecordStatus");
+                bool virtualcam;
+                try { virtualcam = OutputActive(await RequestAsync("GetVirtualcamStatus").ConfigureAwait(false), "GetVirtualcamStatus"); }
+                catch (Exception ex) when (NoVirtualcam(ex)) { virtualcam = false; } // this OBS has no virtual camera: a known "off"
+                Streaming = streaming; Recording = recording; Virtualcam = virtualcam;
                 ProgramSceneChanged?.Invoke(ProgramScene);
                 OutputsChanged?.Invoke(Streaming, Recording, Virtualcam);
             }
-            catch (Exception ex) { Debug.WriteLine("OBS refresh: " + ex.Message); }
+            // A failed or unreadable status is unknown, never "off": don't publish it or report Connected; the loop retries.
+            catch (Exception ex) { Debug.WriteLine("OBS refresh: " + ex.Message); throw; }
         }
+
+        /// <summary>The outputActive flag of a Get*Status answer or *StateChanged event, or null when OBS didn't say.</summary>
+        public static bool? OutputActiveOrNull(JObject r) => r?["outputActive"]?.Type == JTokenType.Boolean ? (bool?)r["outputActive"] : null;
+
+        /// <summary>The outputActive flag of a Get*Status answer; an answer without it is unknown, never "off" (throws).</summary>
+        public static bool OutputActive(JObject r, string request) =>
+            OutputActiveOrNull(r) ?? throw new IOException($"OBS didn't say whether the output is active ({request})");
+
+        /// <summary>OBS says this build has no virtual camera (unknown request, or "not available"): a known "off",
+        /// unlike a timeout or any other failed read.</summary>
+        public static bool NoVirtualcam(Exception ex) => ex is ObsRequestException r && (r.Code == 204 || r.Code == 604);
 
         private async Task ReadLoopAsync(ClientWebSocket ws, CancellationToken token)
         {
@@ -232,15 +244,18 @@ namespace VSCView.Obs
                     ProgramSceneChanged?.Invoke(ProgramScene);
                     break;
                 case "StreamStateChanged":
-                    Streaming = (bool?)data?["outputActive"] ?? false;
+                    if (OutputActiveOrNull(data) == null) break; // no state in the event: keep the last known one
+                    Streaming = (bool)OutputActiveOrNull(data);
                     OutputsChanged?.Invoke(Streaming, Recording, Virtualcam);
                     break;
                 case "RecordStateChanged":
-                    Recording = (bool?)data?["outputActive"] ?? false;
+                    if (OutputActiveOrNull(data) == null) break; // no state in the event: keep the last known one
+                    Recording = (bool)OutputActiveOrNull(data);
                     OutputsChanged?.Invoke(Streaming, Recording, Virtualcam);
                     break;
                 case "VirtualcamStateChanged":
-                    Virtualcam = (bool?)data?["outputActive"] ?? false;
+                    if (OutputActiveOrNull(data) == null) break; // no state in the event: keep the last known one
+                    Virtualcam = (bool)OutputActiveOrNull(data);
                     OutputsChanged?.Invoke(Streaming, Recording, Virtualcam);
                     break;
             }
