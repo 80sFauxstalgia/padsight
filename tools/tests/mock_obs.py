@@ -72,6 +72,8 @@ state = {
                              # hostile: a refusal with a bidi override and a line break; notactive: "output is not active"
     'outputlist_fail': False,  # GetOutputList fails
     'hang': [],                # request types that never get an answer
+    'delay': {},               # request type -> seconds before it is handled and answered
+    'slow_after': 3.0,         # slow start: seconds from StartStream to live
     'aitum_live_at': {},   # Aitum output name -> when a slow start goes live
     'live_at': 0.0,   # slow start: when the stream goes live
     'mrtmp': {'1001': False, '1002': False},              # target id -> running
@@ -164,7 +166,7 @@ def handle_request(rtype, data):
             return True, {}
         if mode == 'slow':
             import time
-            state['live_at'] = time.time() + 3
+            state['live_at'] = time.time() + state['slow_after']
             return True, {}
         state['streaming'] = True
         stream_event()
@@ -351,6 +353,8 @@ async def ws_handler(reader, writer, password):
                 if d['requestType'] in state['hang']:
                     print('mock: %s -> no answer (hang)' % d['requestType'])
                     continue
+                if d['requestType'] in state['delay']:
+                    await asyncio.sleep(state['delay'][d['requestType']])
                 ok, res = handle_request(d['requestType'], d.get('requestData'))
                 print('mock: %s %s -> %s' % (d['requestType'], json.dumps(d.get('requestData')), 'ok' if ok else res))
                 out = {'requestType': d['requestType'], 'requestId': d['requestId'],
@@ -418,6 +422,9 @@ async def control_handler(reader, writer):
         state['aitum_answer'] = q.get('answer', 'plain')
     elif u.path == '/startmode':
         state['start_mode'] = q.get('m', 'ok')
+        state['slow_after'] = float(q.get('after', '3'))
+    elif u.path == '/delay':
+        state['delay'] = {q['type']: float(q.get('s', '0'))} if q.get('type') else {}
     elif u.path == '/scene':
         state['scene'] = q.get('name', state['scene'])
         await broadcast_event('CurrentProgramSceneChanged', {'sceneName': state['scene']}, 1 << 2)

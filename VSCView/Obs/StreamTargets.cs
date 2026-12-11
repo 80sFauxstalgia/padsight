@@ -53,7 +53,18 @@ namespace VSCView.Obs
         public const string AitumVendor = "aitum-multistream";
         public const string AitumOutputPrefix = "aitum_multi_output_";
 
-        public static StreamDiscovery Discover(ObsClient obs)
+        /// <summary>
+        /// One time budget per operation: each request gets at most what is left of it (and never more than 5 s), so a
+        /// request started just before the deadline can't run past it.
+        /// </summary>
+        private static JObject Req(ObsClient obs, DateTime deadline, string type, JObject data = null)
+        {
+            double left = (deadline - DateTime.UtcNow).TotalMilliseconds;
+            if (left < 1) throw new TimeoutException("No time left for " + type);
+            return obs.Request(type, data, (int)Math.Min(left, 5000));
+        }
+
+        public static StreamDiscovery Discover(ObsClient obs, DateTime deadline)
         {
             var d = new StreamDiscovery();
 
@@ -63,7 +74,7 @@ namespace VSCView.Obs
             string mainNote = null;
             try
             {
-                JObject st = obs.Request("GetStreamStatus");
+                JObject st = Req(obs, deadline, "GetStreamStatus");
                 mainActive = (bool?)st["outputActive"] ?? false;
                 if ((bool?)st["outputReconnecting"] ?? false) mainNote = "Reconnecting";
             }
@@ -75,7 +86,7 @@ namespace VSCView.Obs
             var activeOutputs = new HashSet<string>(StringComparer.Ordinal);
             try
             {
-                foreach (JObject o in (JArray)obs.Request("GetOutputList")["outputs"] ?? new JArray())
+                foreach (JObject o in (JArray)Req(obs, deadline, "GetOutputList")["outputs"] ?? new JArray())
                 {
                     string name = (string)o["outputName"];
                     if (!((bool?)o["outputActive"] ?? false) || name == null) continue;
@@ -90,7 +101,7 @@ namespace VSCView.Obs
             // obs-multi-rtmp: one start hotkey per target, "obs-multi-rtmp.start.<id>" (start_all has no dot).
             try
             {
-                var hotkeys = ((JArray)obs.Request("GetHotkeyList")["hotkeys"] ?? new JArray()).Select(h => (string)h).Where(h => h != null).ToList();
+                var hotkeys = ((JArray)Req(obs, deadline, "GetHotkeyList")["hotkeys"] ?? new JArray()).Select(h => (string)h).Where(h => h != null).ToList();
                 var ids = hotkeys.Where(h => h.StartsWith(MultiRtmpStart, StringComparison.Ordinal))
                     .Select(h => h.Substring(MultiRtmpStart.Length)).Where(IsSafeId).Distinct().ToList();
                 d.MultiRtmp = ids.Count > 0;
@@ -103,7 +114,7 @@ namespace VSCView.Obs
             // Aitum Multistream: answers its vendor request only when installed.
             try
             {
-                JObject r = obs.Request("CallVendorRequest", new JObject { ["vendorName"] = AitumVendor, ["requestType"] = "get_outputs" });
+                JObject r = Req(obs, deadline, "CallVendorRequest", new JObject { ["vendorName"] = AitumVendor, ["requestType"] = "get_outputs" });
                 JToken data = r["responseData"];
                 JArray outs = data as JArray ?? data?["outputs"] as JArray ?? (data as JObject)?.Properties().Select(p => p.Value).OfType<JArray>().FirstOrDefault();
                 d.Aitum = true;
@@ -210,9 +221,9 @@ namespace VSCView.Obs
                     return results;
                 }
             }
-            // After the first timeout, or past the operation's deadline, the remaining plugin targets are skipped, so a slow
-            // OBS can't hold the stream-operation lock for a timeout per target.
-            bool slow = false;
+            // After the first timeout (discovery's included), or past the operation's deadline, the remaining plugin
+            // targets are skipped, so a slow OBS can't hold the stream-operation lock for a timeout per target.
+            bool slow = d.ObsSlow;
             foreach (var t in plugins)
             {
                 if (slow || DateTime.UtcNow > deadline)
@@ -220,7 +231,7 @@ namespace VSCView.Obs
                     results.Add(new StreamResult { Key = t.Key, Ok = false, Message = start ? SkippedSlow : NotStoppedSlow });
                     continue;
                 }
-                StreamResult r = RunPlugin(obs, t, start);
+                StreamResult r = RunPlugin(obs, t, start, deadline);
                 results.Add(r);
                 slow = r.TimedOut;
                 if (!slow) Thread.Sleep(150); // let each plugin settle; avoids a burst of simultaneous connects
@@ -238,12 +249,16 @@ namespace VSCView.Obs
             if (t.Active == true) return new StreamResult { Key = t.Key, Ok = true, Message = "Already live" };
             try
             {
-                obs.Request("StartStream");
+                Req(obs, deadline, "StartStream");
                 var end = DateTime.UtcNow.AddMilliseconds(waitMs);
                 if (end > deadline) end = deadline;
                 while (DateTime.UtcNow < end)
                 {
-                    if ((bool?)obs.Request("GetStreamStatus")["outputActive"] == true) return new StreamResult { Key = t.Key, Ok = true, Message = "Live" };
+                    // Each status poll must answer before the wait ends: a "live" that arrives after it doesn't count.
+                    JObject st;
+                    try { st = Req(obs, end, "GetStreamStatus"); }
+                    catch (TimeoutException) { break; }
+                    if ((bool?)st["outputActive"] == true) return new StreamResult { Key = t.Key, Ok = true, Message = "Live" };
                     Thread.Sleep(300);
                 }
                 return new StreamResult
@@ -266,7 +281,7 @@ namespace VSCView.Obs
             catch (Exception ex) { return Failed(t, ex); }
         }
 
-        private static StreamResult RunPlugin(ObsClient obs, StreamTarget t, bool start)
+        private static StreamResult RunPlugin(ObsClient obs, StreamTarget t, bool start, DateTime deadline)
         {
             // Start skips what is already live. Stop is always sent: an output that is still connecting reads as off, and a
             // stop the user confirmed must not be skipped on that.
@@ -275,7 +290,7 @@ namespace VSCView.Obs
             {
                 if (t.Kind == "mrtmp")
                 {
-                    obs.Request("TriggerHotkeyByName", new JObject { ["hotkeyName"] = (start ? MultiRtmpStart : MultiRtmpStop) + t.Name });
+                    Req(obs, deadline, "TriggerHotkeyByName", new JObject { ["hotkeyName"] = (start ? MultiRtmpStart : MultiRtmpStop) + t.Name });
                     // The plugin skips targets that are disabled in its dock, and reports nothing back.
                     return new StreamResult
                     {
@@ -288,7 +303,7 @@ namespace VSCView.Obs
                     string refusal;
                     try
                     {
-                        JObject r = obs.Request("CallVendorRequest", new JObject
+                        JObject r = Req(obs, deadline, "CallVendorRequest", new JObject
                         {
                             ["vendorName"] = AitumVendor,
                             ["requestType"] = start ? "start_output" : "stop_output",

@@ -344,6 +344,40 @@ code, r = api('obs/streams')
 check('the stream list reports a slow OBS instead of failing', code == 200 and r.get('obsSlow') is True, (code, r.get('obsSlow')))
 control('/hang')
 
+# 7m. one time budget per operation, and discovery's timeout is carried into the plugin loop (review sol-t3-ps3-r1)
+control('/reset')
+wait_connected()
+api('obs/streams/action', {'op': 'start', 'targets': ['main'], 'confirm': True})
+control('/hang?type=CallVendorRequest')   # Aitum's get_outputs hangs; obs-multi-rtmp was already found by then
+mark = len(calls())
+code, r = api('obs/streams/action', {'op': 'stop', 'targets': ['mrtmp:1001', 'main'], 'confirm': True})
+res = {x['key']: x for x in r.get('results', [])}
+c = calls()[mark:]
+check('after discovery timed out, no plugin request is sent', not any(x.startswith('TriggerHotkeyByName') for x in c), c)
+check('the known plugin target is reported as not stopped', res.get('mrtmp:1001', {}).get('ok') is False and res['mrtmp:1001']['message'].startswith('Not stopped'), r)
+check('and OBS\'s own stream is still stopped', res.get('main', {}).get('ok') is True and not control('/state')['streaming'], r)
+mark = len(calls())
+code, r = api('obs/streams/action', {'op': 'start', 'targets': ['main', 'mrtmp:1001'], 'confirm': True})
+res = {x['key']: x for x in r.get('results', [])}
+check('a start after a discovery timeout sends no plugin hotkey', not any(x.startswith('TriggerHotkeyByName') for x in calls()[mark:]) and res.get('mrtmp:1001', {}).get('ok') is False, (r, calls()[mark:]))
+control('/hang')
+api('obs/streams/action', {'op': 'stop', 'targets': ['main'], 'confirm': True})
+# A status poll begun just before the 15 s wait ends and answered after it must not count as live.
+control('/startmode?m=slow&after=14')
+control('/delay?type=GetStreamStatus&s=4')
+mark = len(calls())
+t0 = time.time()
+code, r = api('obs/streams/action', {'op': 'start', 'targets': ['main', 'aitum:Kick'], 'confirm': True})
+took = time.time() - t0
+res = {x['key']: x for x in r.get('results', [])}
+check('a "live" answered after the 15 s wait is not accepted', code == 200 and res.get('main', {}).get('ok') is False and 'may still go live' in res['main']['message'], r)
+check('so no plugin target was started', not any(x.startswith('CallVendorRequest:start_output') for x in calls()[mark:]) and res.get('aitum:Kick', {}).get('ok') is False, calls()[mark:])
+check('and the wait ended on time', took < 22, round(took, 1))
+control('/delay')
+control('/startmode?m=ok')
+time.sleep(1)
+api('obs/streams/action', {'op': 'stop', 'targets': ['main'], 'confirm': True})
+
 # 8. labels, types and combinations
 code, r = api('obs/streams/prefs', {'targets': {'main': {'label': 'Main', 'type': 'Twitch'}, 'mrtmp:1001': {'label': 'Second', 'type': 'YouTube'}},
                                     'combos': {'Weekend': ['main', 'mrtmp:1001']}})

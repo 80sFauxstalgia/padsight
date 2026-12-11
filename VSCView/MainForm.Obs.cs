@@ -303,7 +303,7 @@ namespace VSCView
         private ApiResponse ApiObsStreams()
         {
             if (obs?.Status != ObsClient.ObsStatus.Connected) return ApiResponse.Error(409, "Link PadSight to OBS first");
-            StreamDiscovery d = StreamTargets.Discover(obs);
+            StreamDiscovery d = StreamTargets.Discover(obs, DateTime.UtcNow.AddSeconds(20));
             return ApiResponse.Ok(JsonConvert.SerializeObject(new
             {
                 targets = d.Targets.Select(t => new { key = t.Key, kind = t.Kind, name = t.Name, active = t.Active, note = t.Note }),
@@ -338,13 +338,15 @@ namespace VSCView
             {
                 // One deadline for the whole operation; a stop's own OBS stream is never skipped (see StreamTargets.Run).
                 DateTime deadline = DateTime.UtcNow.AddSeconds(op == "start" ? 45 : 60);
-                StreamDiscovery d = StreamTargets.Discover(obs); // fresh, inside the lock: the true state after any earlier action
+                StreamDiscovery d = StreamTargets.Discover(obs, deadline); // fresh, inside the lock: the true state after any earlier action
                 var known = new HashSet<string>(d.Targets.Select(t => t.Key));
                 var unknown = keys.Where(k => !known.Contains(k)).ToList();
                 // A start refuses streams OBS doesn't list. A stop never refuses as a whole: it stops every stream OBS
                 // does list (OBS's own stream included) and reports the missing ones as failed, because a plugin that
                 // didn't answer this time, or a renamed output, must not keep the rest live.
-                if (unknown.Count > 0 && op == "start") return ApiResponse.Error(400, "OBS doesn't have these streams (any more): " + string.Join(", ", unknown));
+                if (unknown.Count > 0 && op == "start")
+                    return ApiResponse.Error(400, (d.ObsSlow ? "OBS is slow to answer, so these streams couldn't be checked; nothing was started: "
+                        : "OBS doesn't have these streams (any more): ") + string.Join(", ", unknown));
                 results.AddRange(StreamTargets.Run(obs, d, op == "start", keys.Where(known.Contains).ToList(), deadline));
                 results.AddRange(unknown.Select(k => new StreamResult
                 {

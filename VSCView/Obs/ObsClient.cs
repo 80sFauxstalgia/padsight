@@ -261,7 +261,9 @@ namespace VSCView.Obs
             pending[id] = tcs;
             var d = new JObject { ["requestType"] = type, ["requestId"] = id };
             if (data != null) d["requestData"] = data;
-            // The send is bounded too: a stalled socket must not hold a caller (and any lock it holds) forever.
+            // One budget for the send and the answer together: a stalled socket must not hold a caller (and any lock
+            // it holds) forever, and a slow send leaves less time for the answer, never a fresh allowance.
+            var spent = Stopwatch.StartNew();
             using (var sendTimeout = new CancellationTokenSource(timeoutMs))
             {
                 try { await SendAsync(ws, new JObject { ["op"] = 6, ["d"] = d }, sendTimeout.Token).ConfigureAwait(false); }
@@ -271,8 +273,8 @@ namespace VSCView.Obs
                     throw new TimeoutException($"OBS didn't take {type} in time");
                 }
             }
-            var done = await Task.WhenAny(tcs.Task, Task.Delay(timeoutMs)).ConfigureAwait(false);
-            if (done != tcs.Task)
+            int left = timeoutMs - (int)spent.ElapsedMilliseconds;
+            if (!tcs.Task.IsCompleted && (left <= 0 || await Task.WhenAny(tcs.Task, Task.Delay(left)).ConfigureAwait(false) != tcs.Task))
             {
                 pending.TryRemove(id, out _);
                 throw new TimeoutException($"OBS didn't answer {type}");
