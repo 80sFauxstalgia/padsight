@@ -156,6 +156,8 @@ def handle_request(rtype, data):
             return False, (702, 'Failed' + chr(0x202E) + chr(10) + 'now')
         if mode == 'long':
             return False, (702, 'x' * 5000)
+        if mode == 'longemoji':   # a surrogate pair right at the cap
+            return False, (702, 'x' * 171 + '\U0001F600' * 40)  # "OBS refused StartStream: " is 25 long, so a pair starts at 196
         if mode == 'linesep':
             return False, (702, 'Failed' + chr(0x2028) + 'now')
         if mode == 'never':
@@ -222,7 +224,7 @@ def handle_request(rtype, data):
                     del state['aitum_live_at'][n]      # still connecting: stopping cancels it
                 elif state['aitum_refuse']:
                     err = {'objerr': {'code': 5}, 'hostile': 'stop' + chr(0x202E) + chr(10) + 'refused',
-                           'notactive': 'output is not active'}.get(state['aitum_answer'], 'stop refused (mock)')
+                           'notactive': 'output is not active', 'long': 'y' * 5000}.get(state['aitum_answer'], 'stop refused (mock)')
                     out['responseData'] = {'success': False, 'error': err}
                     return True, out
                 elif state['aitum'][n]:

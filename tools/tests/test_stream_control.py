@@ -286,8 +286,23 @@ check('an OBS error comment with a line separator (U+2028) is not shown', msg ==
 control('/startmode?m=long')
 code, r = api('obs/streams/action', {'op': 'start', 'targets': ['main'], 'confirm': True})
 msg = r['results'][0]['message'] if code == 200 else ''
-check('a long OBS error comment is capped', 0 < len(msg) <= 203 and msg.endswith('...'), len(msg))
+def u16(x):
+    return len(x.encode('utf-16-le')) // 2
+def whole_pairs(x):
+    return not any(0xD800 <= ord(ch) <= 0xDFFF for ch in x)
+check('a long OBS error comment is capped at 200 characters, the "..." included', 0 < u16(msg) <= 200 and msg.endswith('...'), u16(msg))
+control('/startmode?m=longemoji')
+code, r = api('obs/streams/action', {'op': 'start', 'targets': ['main'], 'confirm': True})
+msg = r['results'][0]['message'] if code == 200 else ''
+check('the cap never splits a surrogate pair', 0 < u16(msg) <= 200 and msg.endswith('...') and whole_pairs(msg), (u16(msg), msg[-6:]))
 control('/startmode?m=ok')
+api('obs/streams/action', {'op': 'start', 'targets': ['aitum:Kick'], 'confirm': True})
+control('/aitummode?m=ok&refuse=1&answer=long')
+code, r = api('obs/streams/action', {'op': 'stop', 'targets': ['aitum:Kick'], 'confirm': True})
+msg = r['results'][0]['message'] if code == 200 else ''
+check('a long Aitum refusal is capped at 200 characters with its prefix', msg.startswith('Aitum refused: ') and u16(msg) <= 200 and msg.endswith('...'), u16(msg))
+control('/aitummode?m=ok&refuse=0&answer=plain')
+api('obs/streams/action', {'op': 'stop', 'targets': ['aitum:Kick'], 'confirm': True})
 api('obs/streams/action', {'op': 'start', 'targets': ['aitum:Kick'], 'confirm': True})
 control('/aitummode?m=ok&refuse=1&answer=hostile')
 code, r = api('obs/streams/action', {'op': 'stop', 'targets': ['aitum:Kick'], 'confirm': True})

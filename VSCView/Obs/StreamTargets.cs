@@ -165,14 +165,23 @@ namespace VSCView.Obs
         /// Every message that comes from OBS or a plugin (error comments, vendor reasons) passes here before it is shown:
         /// text that isn't plain (controls, bidi overrides, line and paragraph breaks, zero-width characters) is replaced,
         /// not repaired, and long text is
-        /// capped at 200 characters without splitting a surrogate pair.
+        /// capped at 200 characters, the "..." included, without splitting a surrogate pair.
         /// </summary>
         internal static string SafeText(string s)
         {
             if (string.IsNullOrEmpty(s)) return "no reason given";
             if (!IsPlainText(s) || s.Any(IsInvisibleOrBreak)) return ReasonNotShown;
-            if (s.Length <= 200) return s;
-            int cut = char.IsHighSurrogate(s[199]) ? 199 : 200;
+            return Fit(s);
+        }
+
+        public const int MaxShownText = 200;
+
+        /// <summary>Caps a shown message at 200 characters, the "..." included, without splitting a surrogate pair.</summary>
+        internal static string Fit(string s)
+        {
+            if (s.Length <= MaxShownText) return s;
+            int cut = MaxShownText - 3;
+            if (char.IsHighSurrogate(s[cut - 1])) cut--;
             return s.Substring(0, cut) + "...";
         }
 
@@ -295,7 +304,7 @@ namespace VSCView.Obs
                     // answer, counts as done; it is still shown on the status line, since the answer came from a refusal.
                     if (!start && t.Active == false && SaysNotRunning(refusal))
                         return new StreamResult { Key = t.Key, Ok = true, Notice = true, Message = "Already off (Aitum said it isn't running)" };
-                    return new StreamResult { Key = t.Key, Ok = false, Message = "Aitum refused: " + refusal };
+                    return new StreamResult { Key = t.Key, Ok = false, Message = Fit("Aitum refused: " + refusal) };
                 }
                 return new StreamResult { Key = t.Key, Ok = false, Message = "Unknown kind of stream" };
             }
