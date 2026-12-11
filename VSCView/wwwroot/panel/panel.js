@@ -570,8 +570,11 @@
     if (!$('#streamList') || !streams) return;
     const sig = JSON.stringify([streams, streamsError, busyStart, stopsRunning]);
     if (!force && sig === lastSig.streams) return;
+    // While a name is being typed, nothing replaces the row inputs, not even a forced redraw (Refresh, a save's
+    // answer, an action): only the live parts update in place, and the full redraw follows once the field is left
+    // (lastSig stays old, so the next poll redraws).
     const typing = document.activeElement && $('#streamList').contains(document.activeElement) && document.activeElement.type === 'text';
-    if (typing && !force) { updateStreamsInPlace(); return; }
+    if (typing) { updateStreamsInPlace(); return; }
     lastSig.streams = sig;
     const ticked = new Set($$('#streamList [data-ssel]:checked').map(x => x.dataset.ssel));
     const kind = { main: 'OBS', mrtmp: 'MULTI-RTMP', aitum: 'AITUM' };

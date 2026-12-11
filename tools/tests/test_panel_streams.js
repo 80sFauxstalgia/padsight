@@ -67,5 +67,35 @@ const T = (key, active) => ({ key, kind: key === 'main' ? 'main' : key.split(':'
   check('Start all sends what is listed now', JSON.stringify(f('start', 'all')) === '["main"]', f('start', 'all'));
 }
 
+// ---------------------------------------------------------------- renderStreams while typing (finding: forced redraw)
+{
+  function el(extra) {
+    const e = { _html: null, className: '', textContent: '', dataset: {}, children: [], contains: () => false };
+    Object.defineProperty(e, 'innerHTML', { get() { return this._html || ''; }, set(v) { this._html = v; } });
+    return Object.assign(e, extra);
+  }
+  const input = el({ type: 'text', value: 'Week' });
+  const list = el({ contains: x => x === input });
+  const others = {};
+  const env = {
+    streams: { targets: [T('main', false)], saved: { prefs: {}, combos: {} }, multiRtmp: false, aitum: false },
+    streamsError: null, busyStart: null, stopsRunning: 0, lastSig: {},
+    document: { activeElement: input },
+    $: sel => sel === '#streamList' ? list : (others[sel] = others[sel] || el()),
+    $$: () => [], esc: x => String(x), streamPref: () => ({}), streamLabel: t => t.key, rowStatus: () => '',
+    startLocked: () => false, setText: () => {}, updateStreamLines: () => {}, STREAM_TYPES: [],
+    updateStreamsInPlace: () => { env.inPlace++; },
+    inPlace: 0,
+  };
+  const names = Object.keys(env).filter(k => k !== 'inPlace');
+  const render = new Function(...names, cut('renderStreams') + '\nreturn renderStreams;')(...names.map(n => n === 'updateStreamsInPlace' ? () => { env.inPlace++; } : env[n]));
+  let threw = null;
+  try { render(true); } catch (e) { threw = e.message; }
+  check('a forced redraw while a name is typed leaves the row inputs alone', !threw && list._html === null && env.inPlace === 1, { threw, replaced: list._html !== null, inPlace: env.inPlace });
+  try { render(false); } catch (e) { threw = e.message; }
+  check('so does an ordinary redraw', !threw && list._html === null && env.inPlace === 2, { threw, inPlace: env.inPlace });
+  env.document.activeElement = null;
+}
+
 console.log('\n' + failures.length + ' failure(s)');
 process.exit(failures.length ? 1 : 0);
