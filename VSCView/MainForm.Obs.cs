@@ -111,6 +111,8 @@ namespace VSCView
                 version = obs?.ObsVersion,
                 scene = obs?.ProgramScene,
                 streaming = obs?.Streaming ?? false,
+                streamsVersion = obs?.StreamsVersion ?? 0,
+                connection = obs?.ConnectionId ?? 0,
                 recording = obs?.Recording ?? false,
                 visible = overlayHub?.Visible ?? true,
                 hiddenReason = HiddenReason(),
@@ -283,6 +285,142 @@ namespace VSCView
             obs.Request("SetInputSettings", new JObject { ["inputName"] = name, ["inputSettings"] = new JObject { ["url"] = ub.Uri.AbsoluteUri } });
             return ApiResponse.Ok(JsonConvert.SerializeObject(new { fixedSource = name, url = ub.Uri.AbsoluteUri }));
         }
+
+        #region Stream control
+        private static readonly Regex StreamKeyRx = new Regex(@"^(main|mrtmp:[A-Za-z0-9_\-]{1,64}|aitum:[^\x00-\x1F\x7F-\x9F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]{1,128})\z");
+        private static readonly Regex ComboNameRx = new Regex(@"^[\p{L}\p{N} _\-]{1,32}\z");
+        private static readonly Regex StreamTypeRx = new Regex(@"^[\p{L}\p{N} _\-\.]{1,24}\z");
+        // One start or stop at a time: a Stop sent while a Start waits for OBS must see the real state afterwards,
+        // not "everything off" followed by the Start bringing everything live.
+        private static readonly System.Threading.SemaphoreSlim streamOpLock = new System.Threading.SemaphoreSlim(1, 1);
+
+        private object StreamPrefsView() => new
+        {
+            prefs = settings.StreamPrefs ?? new Dictionary<string, StreamPref>(),
+            combos = settings.StreamCombos ?? new Dictionary<string, List<string>>(),
+        };
+
+        /// <summary>GET /api/obs/streams: every stream PadSight can start or stop, plus the saved labels, types and combos (server thread).</summary>
+        private ApiResponse ApiObsStreams()
+        {
+            if (obs?.Status != ObsClient.ObsStatus.Connected) return ApiResponse.Error(409, "Link PadSight to OBS first");
+            int conn = obs.ConnectionId; // the list belongs to this connection; actions confirmed from it must carry it
+            StreamDiscovery d = StreamTargets.Discover(obs, conn, DateTime.UtcNow.AddSeconds(20));
+            return ApiResponse.Ok(JsonConvert.SerializeObject(new
+            {
+                targets = d.Targets.Select(t => new { key = t.Key, kind = t.Kind, name = t.Name, active = t.Active, note = t.Note }),
+                multiRtmp = d.MultiRtmp, multiRtmpActive = d.MultiRtmpActive, aitum = d.Aitum,
+                outputListOk = d.OutputListOk, obsSlow = d.ObsSlow,
+                version = obs.StreamsVersion,
+                connection = conn,
+                saved = StreamPrefsView(),
+            }));
+        }
+
+        /// <summary>
+        /// POST /api/obs/streams/action {op: "start"|"stop", targets: [keys], confirm: true, connection: n}. Going live is public
+        /// and stopping ends a broadcast, so the call must carry confirm: true (the panel asks the user first), and the
+        /// OBS connection the confirmed list came from: after a reconnect (or a switch to another OBS) nothing is sent.
+        /// Server thread.
+        /// </summary>
+        private ApiResponse ApiObsStreamAction(JObject b)
+        {
+            if (obs?.Status != ObsClient.ObsStatus.Connected) return ApiResponse.Error(409, "Link PadSight to OBS first");
+            if (b["confirm"]?.Type != JTokenType.Boolean || !(bool)b["confirm"]) return ApiResponse.Error(400, "Starting or stopping a stream needs confirm: true");
+            string op = b["op"]?.Type == JTokenType.String ? (string)b["op"] : null; // checked before any conversion
+            if (op != "start" && op != "stop") return ApiResponse.Error(400, "op must be start or stop");
+            if (!(b["targets"] is JArray arr) || arr.Count == 0 || arr.Count > 50 || arr.Any(x => x.Type != JTokenType.String))
+                return ApiResponse.Error(400, "Choose at least one stream");
+            // An integer too big for a long arrives as a BigInteger: it fails the "is long" check instead of throwing.
+            if (!(b["connection"] is JValue cv && cv.Type == JTokenType.Integer && cv.Value is long cl && cl >= 1 && cl <= int.MaxValue))
+                return ApiResponse.Error(400, "connection must be the OBS connection the streams were listed on");
+            int conn = (int)cl;
+            var keys = arr.Select(x => (string)x).Distinct().ToList();
+            if (keys.Any(k => !StreamKeyRx.IsMatch(k))) return ApiResponse.Error(400, "Unknown stream key");
+            // A Stop waits longer than the worst-case Start (a 45 s deadline for discovery and the plugin starts, plus at
+            // most two OBS calls already in flight at about 10 s each: about 65 s), so a confirmed Stop queued behind a
+            // slow Start still runs instead of being refused.
+            if (!streamOpLock.Wait(op == "stop" ? 90000 : 30000))
+                return ApiResponse.Error(409, "Another start or stop is still running. Try again in a moment.");
+            var results = new List<StreamResult>();
+            try
+            {
+                // One deadline for the whole operation; a stop's own OBS stream is never skipped (see StreamTargets.Run).
+                // Rechecked inside the lock: the user confirmed these streams on one OBS connection, and the action runs on
+                // that one or not at all (every request below is bound to it too).
+                if (obs.Status != ObsClient.ObsStatus.Connected || obs.ConnectionId != conn)
+                    return ApiResponse.Error(409, "The OBS connection changed since you confirmed. Nothing was started or stopped; check the list and try again.");
+                DateTime deadline = DateTime.UtcNow.AddSeconds(op == "start" ? 45 : 60);
+                StreamDiscovery d = StreamTargets.Discover(obs, conn, deadline); // fresh, inside the lock: the true state after any earlier action
+                var known = new HashSet<string>(d.Targets.Select(t => t.Key));
+                var unknown = keys.Where(k => !known.Contains(k)).ToList();
+                // A start refuses streams OBS doesn't list. A stop never refuses as a whole: it stops every stream OBS
+                // does list (OBS's own stream included) and reports the missing ones as failed, because a plugin that
+                // didn't answer this time, or a renamed output, must not keep the rest live.
+                if (unknown.Count > 0 && op == "start")
+                    return ApiResponse.Error(400, (d.ObsSlow ? "OBS is slow to answer, so these streams couldn't be checked; nothing was started: "
+                        : "OBS doesn't have these streams (any more): ") + string.Join(", ", unknown));
+                results.AddRange(StreamTargets.Run(obs, conn, d, op == "start", keys.Where(known.Contains).ToList(), deadline));
+                results.AddRange(unknown.Select(k => new StreamResult
+                {
+                    Key = k, Ok = false,
+                    Message = d.ObsSlow
+                        ? "Not stopped: OBS is slow to answer, so this stream couldn't be checked. Check it in OBS."
+                        : "OBS doesn't list this stream right now, so it wasn't stopped. Check it in OBS.",
+                }));
+            }
+            finally { streamOpLock.Release(); }
+            Debug.WriteLine($"Stream {op}: " + string.Join("; ", results.Select(r => $"{r.Key} {(r.Ok ? "ok" : "failed")} {r.Message}")));
+            return ApiResponse.Ok(JsonConvert.SerializeObject(new
+            {
+                op,
+                results = results.Select(r => new { key = r.Key, ok = r.Ok, message = r.Message, notice = r.Notice }),
+            }));
+        }
+
+        /// <summary>POST /api/obs/streams/prefs {targets?: {key: {label, type}}, combos?: {name: [keys]}}. Replaces what it's given.</summary>
+        private ApiResponse ApiObsStreamPrefs(JObject b)
+        {
+            // Validate everything first; nothing is saved unless the whole request is valid. A section that is
+            // supplied must have the documented shape (an object of objects with string fields), never be skipped.
+            Dictionary<string, StreamPref> map = null;
+            Dictionary<string, List<string>> combos = null;
+            if (b["targets"] != null && !(b["targets"] is JObject)) return ApiResponse.Error(400, "targets must be an object");
+            if (b["combos"] != null && !(b["combos"] is JObject)) return ApiResponse.Error(400, "combos must be an object");
+            if (b["targets"] is JObject tp)
+            {
+                map = new Dictionary<string, StreamPref>();
+                if (tp.Count > 100) return ApiResponse.Error(400, "Too many streams");
+                foreach (var p in tp.Properties())
+                {
+                    if (!StreamKeyRx.IsMatch(p.Name)) return ApiResponse.Error(400, "Unknown stream key");
+                    if (!(p.Value is JObject pv) || pv.Properties().Any(f => (f.Name == "label" || f.Name == "type") && f.Value.Type != JTokenType.String))
+                        return ApiResponse.Error(400, "Each stream needs {label, type} as text");
+                    string label = ((string)pv["label"] ?? "").Trim(), type = ((string)pv["type"] ?? "").Trim();
+                    if (label.Length > 40 || !StreamTargets.IsPlainText(label)) return ApiResponse.Error(400, "Keep stream names to 40 plain characters");
+                    if (type.Length > 0 && !StreamTypeRx.IsMatch(type)) return ApiResponse.Error(400, "Use a short word for the type, e.g. Twitch");
+                    if (label.Length > 0 || type.Length > 0) map[p.Name] = new StreamPref { Label = label.Length > 0 ? label : null, Type = type.Length > 0 ? type : null };
+                }
+            }
+            if (b["combos"] is JObject cp)
+            {
+                if (cp.Count > 12) return ApiResponse.Error(400, "Up to 12 saved combinations");
+                combos = new Dictionary<string, List<string>>();
+                foreach (var p in cp.Properties())
+                {
+                    string name = p.Name.Trim();
+                    if (!ComboNameRx.IsMatch(name)) return ApiResponse.Error(400, "Name combinations with letters, numbers, spaces, - and _ (up to 32)");
+                    if (!(p.Value is JArray keys) || keys.Count == 0 || keys.Count > 50 || keys.Any(k => k.Type != JTokenType.String || !StreamKeyRx.IsMatch((string)k)))
+                        return ApiResponse.Error(400, $"\"{name}\" needs at least one stream");
+                    combos[name] = keys.Select(k => (string)k).Distinct().ToList();
+                }
+            }
+            if (map != null) settings.StreamPrefs = map;
+            if (combos != null) settings.StreamCombos = combos;
+            SaveSettings();
+            return ApiResponse.Ok(JsonConvert.SerializeObject(new { saved = StreamPrefsView() }));
+        }
+        #endregion
 
         private ApiResponse ApiVisibility(JObject b)
         {

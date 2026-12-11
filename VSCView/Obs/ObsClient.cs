@@ -20,8 +20,9 @@ namespace VSCView.Obs
     /// </summary>
     public sealed class ObsClient : IDisposable
     {
-        // Event subscription bits (obs-websocket protocol): Scenes = 1 << 2, Outputs = 1 << 6.
-        private const int EventSubscriptions = (1 << 2) | (1 << 6);
+        // Event subscription bits (obs-websocket protocol): Scenes = 1 << 2, Outputs = 1 << 6, Vendors = 1 << 9
+        // (plugin events, e.g. Aitum Multistream's output_started / output_stopped).
+        private const int EventSubscriptions = (1 << 2) | (1 << 6) | (1 << 9);
 
         public enum ObsStatus { Off, Connecting, Connected, WrongPassword, Unreachable }
 
@@ -46,6 +47,16 @@ namespace VSCView.Obs
         public event Action<bool, bool> OutputsChanged;
         /// <summary>Connected, disconnected, or the password was refused.</summary>
         public event Action StatusChanged;
+        /// <summary>A stream output may have started or stopped (main stream, or a plugin's vendor event).</summary>
+        public event Action StreamsChanged;
+        /// <summary>Counts StreamsChanged notifications, so the panel can tell its stream list is stale.</summary>
+        public int StreamsVersion { get; private set; }
+        /// <summary>
+        /// Bumped each time a connection finishes its handshake (a reconnect, or another OBS). A request made with a
+        /// connection id is only sent on that same connection, so an action the user confirmed for one OBS never
+        /// reaches another. Read together with the socket under <see cref="gate"/>.
+        /// </summary>
+        public int ConnectionId { get; private set; }
 
         public bool Streaming { get; private set; }
         public bool Recording { get; private set; }
@@ -67,15 +78,15 @@ namespace VSCView.Obs
         {
             try { cts?.Cancel(); } catch { }
             cts = null;
-            handshakeDone = false;
-            var old = socket;
+            ClientWebSocket old;
+            lock (gate) { handshakeDone = false; old = socket; }
             if (old != null && old.State == WebSocketState.Open)
             {
                 // Polite close on disconnect, bounded so the UI never waits long.
                 try { old.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", CancellationToken.None).Wait(500); } catch { }
             }
-            try { socket?.Abort(); } catch { }
-            socket = null;
+            try { old?.Abort(); } catch { }
+            lock (gate) { if (socket == old) socket = null; }
             FailPending("Disconnected");
             SetStatus(ObsStatus.Off, null);
         }
@@ -95,11 +106,10 @@ namespace VSCView.Obs
             int backoff = 1000;
             while (!token.IsCancellationRequested)
             {
-                handshakeDone = false;
-                SetStatus(ObsStatus.Connecting, null);
                 var ws = new ClientWebSocket();
                 ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
-                socket = ws;
+                lock (gate) { handshakeDone = false; socket = ws; }
+                SetStatus(ObsStatus.Connecting, null);
                 bool authFailed = false;
                 try
                 {
@@ -133,7 +143,7 @@ namespace VSCView.Obs
                     }
 
                     // Read the current scene and outputs first, so "Connected" never shows with an unknown scene.
-                    handshakeDone = true;
+                    lock (gate) { if (socket != ws) throw new OperationCanceledException(); ConnectionId++; handshakeDone = true; }
                     backoff = 3000; // if this session drops (OBS restarting), give it a moment before the first retry
                     var readLoop = ReadLoopAsync(ws, token);
                     await RefreshStateAsync().ConfigureAwait(false);
@@ -157,7 +167,7 @@ namespace VSCView.Obs
                 }
                 finally
                 {
-                    handshakeDone = false;
+                    lock (gate) { if (socket == ws) handshakeDone = false; }
                     try { ws.Abort(); } catch { }
                     FailPending("Disconnected");
                 }
@@ -231,6 +241,13 @@ namespace VSCView.Obs
                 case "StreamStateChanged":
                     Streaming = (bool?)data?["outputActive"] ?? false;
                     OutputsChanged?.Invoke(Streaming, Recording);
+                    StreamsVersion++;
+                    StreamsChanged?.Invoke();
+                    break;
+                case "VendorEvent":
+                    if ((string)data?["vendorName"] != StreamTargets.AitumVendor) break;
+                    StreamsVersion++;
+                    StreamsChanged?.Invoke();
                     break;
                 case "RecordStateChanged":
                     Recording = (bool?)data?["outputActive"] ?? false;
@@ -239,19 +256,35 @@ namespace VSCView.Obs
             }
         }
 
+        public const string ConnectionChanged = "The OBS connection changed, so this wasn't sent. Check the list and try again.";
+
         /// <summary>Send a request and wait for its response data (throws <see cref="ObsRequestException"/> on failure).</summary>
-        public async Task<JObject> RequestAsync(string type, JObject data = null, int timeoutMs = 5000)
+        /// <param name="connection">When not 0, the request is only sent on that connection (see <see cref="ConnectionId"/>).</param>
+        public async Task<JObject> RequestAsync(string type, JObject data = null, int timeoutMs = 5000, int connection = 0)
         {
-            ClientWebSocket ws = socket;
-            if (ws == null || !handshakeDone) throw new InvalidOperationException("Not connected to OBS");
+            ClientWebSocket ws; bool ready; int current;
+            lock (gate) { ws = socket; ready = handshakeDone; current = ConnectionId; }
+            if (ws == null || !ready) throw new InvalidOperationException("Not connected to OBS");
+            if (connection != 0 && connection != current) throw new InvalidOperationException(ConnectionChanged);
             string id = Guid.NewGuid().ToString("N");
             var tcs = new TaskCompletionSource<JObject>(TaskCreationOptions.RunContinuationsAsynchronously);
             pending[id] = tcs;
             var d = new JObject { ["requestType"] = type, ["requestId"] = id };
             if (data != null) d["requestData"] = data;
-            await SendAsync(ws, new JObject { ["op"] = 6, ["d"] = d }, CancellationToken.None).ConfigureAwait(false);
-            var done = await Task.WhenAny(tcs.Task, Task.Delay(timeoutMs)).ConfigureAwait(false);
-            if (done != tcs.Task)
+            // One budget for the send and the answer together: a stalled socket must not hold a caller (and any lock
+            // it holds) forever, and a slow send leaves less time for the answer, never a fresh allowance.
+            var spent = Stopwatch.StartNew();
+            using (var sendTimeout = new CancellationTokenSource(timeoutMs))
+            {
+                try { await SendAsync(ws, new JObject { ["op"] = 6, ["d"] = d }, sendTimeout.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException)
+                {
+                    pending.TryRemove(id, out _);
+                    throw new TimeoutException($"OBS didn't take {type} in time");
+                }
+            }
+            int left = timeoutMs - (int)spent.ElapsedMilliseconds;
+            if (!tcs.Task.IsCompleted && (left <= 0 || await Task.WhenAny(tcs.Task, Task.Delay(left)).ConfigureAwait(false) != tcs.Task))
             {
                 pending.TryRemove(id, out _);
                 throw new TimeoutException($"OBS didn't answer {type}");
@@ -260,9 +293,9 @@ namespace VSCView.Obs
         }
 
         /// <summary>Synchronous wrapper for callers on the UI or server thread.</summary>
-        public JObject Request(string type, JObject data = null, int timeoutMs = 5000)
+        public JObject Request(string type, JObject data = null, int timeoutMs = 5000, int connection = 0)
         {
-            try { return Task.Run(() => RequestAsync(type, data, timeoutMs)).GetAwaiter().GetResult(); }
+            try { return Task.Run(() => RequestAsync(type, data, timeoutMs, connection)).GetAwaiter().GetResult(); }
             catch (AggregateException ex) when (ex.InnerException != null) { throw ex.InnerException; }
         }
 
