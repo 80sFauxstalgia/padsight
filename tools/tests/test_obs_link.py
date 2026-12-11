@@ -5,10 +5,12 @@ Start the mock (python tools/tests/mock_obs.py) and a PadSight instance, then:
 The settings file is only read for the panel key. Standard library only.
 """
 import argparse
+import http.client
 import json
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 ap = argparse.ArgumentParser()
@@ -36,13 +38,16 @@ def api(path, body=None):
 
 
 def raw_post(path, body, headers):
-    """POST without the helper's defaults, so a test can leave out the key, or send another Origin / Content-Type."""
-    req = urllib.request.Request(a.panel + '/api/' + path, data=body, headers=headers, method='POST')
+    """POST exactly these headers (http.client adds no Content-Type, unlike urllib), so a test can leave out the key
+    or the Content-Type, or send another Origin / Content-Type."""
+    u = urllib.parse.urlsplit(a.panel)
+    c = http.client.HTTPConnection(u.hostname, u.port, timeout=10)
     try:
-        with urllib.request.urlopen(req, timeout=10) as r:
-            return r.status, json.loads(r.read() or b'{}')
-    except urllib.error.HTTPError as e:
-        return e.code, json.loads(e.read() or b'{}')
+        c.request('POST', '/api/' + path, body=body, headers=headers)
+        r = c.getresponse()
+        return r.status, json.loads(r.read() or b'{}')
+    finally:
+        c.close()
 
 
 def control(path):
