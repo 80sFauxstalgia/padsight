@@ -282,6 +282,7 @@ check('outputs: unknown keys are not passed through', code == 400 and sent() == 
 # Start: the reply is not the final state; OBS settles a moment later and the pushed state follows.
 code, r = api('obs/outputs', {'streaming': True})
 check('outputs: start stream is accepted and lists it as applied', code == 200 and r.get('applied') == ['streaming'], (code, r))
+check('outputs: the reply carries the state after the start, not the pre-command cache', r.get('obs', {}).get('streaming') is True, r.get('obs'))
 check('outputs: only StartStream was sent', sent() == ['StartStream'], sent())
 s = wait_for(lambda s: s['streaming'], 'streaming settled')
 check('outputs: the pushed state settles to streaming', s['streaming'] is True and not s['recording'] and not s['virtualcam'], s)
@@ -369,6 +370,18 @@ s = wait_for(lambda s: s['status'] == 'Connected', 'camera-less OBS connects', t
 check('refresh: an OBS without a virtual camera connects, camera off', s['status'] == 'Connected' and s['virtualcam'] is False, s)
 control('/fail')
 
+# The pushed state comes later than the settle wait: the reply still carries what OBS says (Get*Status), not the cache.
+control('/reset')
+wait_for(lambda s: not s['streaming'], 'reset for slow push')
+control('/delay?s=5')
+code, r = api('obs/outputs', {'recording': True})
+check('outputs: with a slow push the reply has the state read from OBS after the start',
+      code == 200 and r.get('applied') == ['recording'] and r['obs'].get('recording') is True, (code, r.get('obs')))
+check('outputs: ... and OBS was asked (GetRecordStatus after StartRecord)',
+      control('/state')['requests'][-2:] == ['StartRecord', 'GetRecordStatus'], control('/state')['requests'][-3:])
+control('/reset')
+wait_for(lambda s: not s['recording'], 'reset after slow push', timeout=8)
+
 # Stop everything that runs; outputs that are already off are not asked again.
 control('/reset')
 wait_for(lambda s: not s['streaming'], 'reset again')
@@ -378,6 +391,7 @@ n = len(control('/state')['requests'])
 code, r = api('obs/outputs', {'streaming': False, 'recording': False, 'virtualcam': False})
 sent_now = [x for x in control('/state')['requests'][n:] if x in OUT_REQ]
 check('outputs: stop all only stops what runs', code == 200 and sorted(sent_now) == ['StopRecord', 'StopVirtualcam'], (code, r, sent_now))
+check('outputs: the stop-all reply shows everything off', not any(r['obs'].get(k) for k in ('streaming', 'recording', 'virtualcam')), r.get('obs'))
 s = wait_for(lambda s: not s['recording'] and not s['virtualcam'], 'all off')
 check('outputs: everything ends up off', not s['streaming'] and not s['recording'] and not s['virtualcam'], s)
 

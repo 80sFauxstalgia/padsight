@@ -11,6 +11,7 @@ A tiny control port lets a test drive OBS-side changes:
   curl "http://127.0.0.1:4466/scene?name=BRB"      -> CurrentProgramSceneChanged
   curl "http://127.0.0.1:4466/stream?on=1"         -> StreamStateChanged
   curl "http://127.0.0.1:4466/fail?type=StartRecord"  -> that request type answers an error until /reset (no type: clear)
+  curl "http://127.0.0.1:4466/delay?s=5"           -> later *StateChanged events after a Start/Stop (until /reset)
   curl "http://127.0.0.1:4466/state"               -> JSON dump of scenes and inputs
   curl "http://127.0.0.1:4466/reset"               -> back to the starting scenes and inputs
 Standard library only.
@@ -37,6 +38,7 @@ state = {
     'virtualcam': False,
     'fail': {},      # request type -> forced error
     'requests': [],  # every request type received, in order
+    'settle_delay': 0.4,  # seconds from a Start/Stop answer to its *StateChanged event (/delay?s=)
     'inputs': {  # name -> (kind, settings)
         'Old PadSight': ('browser_source', {'url': 'http://127.0.0.1:47820/?theme=steamcontroller/graphite/Full.json', 'width': 1000, 'height': 760}),
         'Chat widget': ('browser_source', {'url': 'https://example.invalid/chat', 'width': 400, 'height': 600}),
@@ -102,7 +104,7 @@ OUTPUTS = {  # request -> (state key, event, new value)
 
 async def settle_output(key, event, value):
     # Like OBS: Get*Status already says "active", but the *StateChanged event only follows after the STARTING step.
-    await asyncio.sleep(0.4)
+    await asyncio.sleep(state['settle_delay'])
     await broadcast_event(event, {'outputActive': value, 'outputState': 'x'}, 1 << 6)
 
 
@@ -268,6 +270,8 @@ async def control_handler(reader, writer):
     elif u.path == '/record':
         state['recording'] = q.get('on') == '1'
         await broadcast_event('RecordStateChanged', {'outputActive': state['recording'], 'outputState': 'x'}, 1 << 6)
+    elif u.path == '/delay':
+        state['settle_delay'] = float(q.get('s', '0.4'))
     elif u.path == '/fail':
         if q.get('type'):
             state['fail'][q['type']] = [int(q.get('code', '500')), q.get('comment', 'forced failure')]
