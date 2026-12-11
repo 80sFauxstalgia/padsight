@@ -33,7 +33,7 @@ namespace VSCView
             obs = new ObsClient();
             obs.StatusChanged += () => PostToUi(UpdateOverlayVisibility);
             obs.ProgramSceneChanged += scene => PostToUi(() => OnProgramScene(scene));
-            obs.OutputsChanged += (s, r) => PostToUi(UpdateOverlayVisibility);
+            obs.OutputsChanged += (s, r, v) => PostToUi(UpdateOverlayVisibility);
             if (settings.ObsEnabled == true) StartObs();
         }
 
@@ -112,6 +112,7 @@ namespace VSCView
                 scene = obs?.ProgramScene,
                 streaming = obs?.Streaming ?? false,
                 recording = obs?.Recording ?? false,
+                virtualcam = obs?.Virtualcam ?? false,
                 visible = overlayHub?.Visible ?? true,
                 hiddenReason = HiddenReason(),
                 manualHidden,
@@ -282,6 +283,75 @@ namespace VSCView
             var ub = new UriBuilder(url) { Host = "127.0.0.1", Port = overlayHub.Port };
             obs.Request("SetInputSettings", new JObject { ["inputName"] = name, ["inputSettings"] = new JObject { ["url"] = ub.Uri.AbsoluteUri } });
             return ApiResponse.Ok(JsonConvert.SerializeObject(new { fixedSource = name, url = ub.Uri.AbsoluteUri }));
+        }
+
+        /// <summary>
+        /// POST /api/obs/outputs {streaming?, recording?, virtualcam?}: each present key is the TARGET state of that output.
+        /// Each key maps to exactly one official request; absent keys are left alone. Not a generic OBS proxy.
+        /// Runs on the server thread (it waits on OBS, like add-source); state is read on the UI thread.
+        /// The current state is asked of OBS itself (Get*Status), not read from the cached flags: those lag a
+        /// Start/Stop until OBS's *StateChanged event arrives. The reply lists what was <c>applied</c>, and its
+        /// <c>obs</c> carries each requested output as read after the commands: the pushed state if it arrives within
+        /// <see cref="OutputsSettleMs"/>, else OBS's own Get*Status answer (which may still be the old value while the
+        /// output is STARTING; the panel shows those as pending). A failure part-way answers 502 with OBS's error,
+        /// the same <c>applied</c> list and the outputs read so far.
+        /// </summary>
+        private ApiResponse ApiObsOutputs(JObject b)
+        {
+            var wanted = new List<(string key, string status, string start, string stop, bool target)>();
+            foreach (var (key, status, start, stop) in new[] {
+                ("streaming", "GetStreamStatus", "StartStream", "StopStream"),
+                ("recording", "GetRecordStatus", "StartRecord", "StopRecord"),
+                ("virtualcam", "GetVirtualcamStatus", "StartVirtualcam", "StopVirtualcam") })
+            {
+                if (b[key] == null) continue;
+                if (b[key].Type != JTokenType.Boolean) return ApiResponse.Error(400, $"\"{key}\" must be true or false");
+                wanted.Add((key, status, start, stop, (bool)b[key]));
+            }
+            if (wanted.Count == 0) return ApiResponse.Error(400, "Send streaming, recording and/or virtualcam as true or false");
+            if (obs == null || obs.Status != ObsClient.ObsStatus.Connected)
+                return new ApiResponse { Code = 409, Json = OnUi(() => { var st = ObsState();
+                    return JsonConvert.SerializeObject(new { error = "OBS isn't connected" + (obs?.Error != null ? ": " + obs.Error : ""), obs = st }); }) };
+            var applied = new List<string>();
+            var read = new Dictionary<string, bool>(); // output -> state read from OBS after the commands
+            try
+            {
+                foreach (var w in wanted)
+                {
+                    // Only an OBS that says it has no virtual camera reads as off (a start then fails on StartVirtualcam
+                    // itself, a stop is a skip). Any other failed or unreadable status is unknown: it goes to the 502 below.
+                    bool current;
+                    try { current = ObsClient.OutputActive(obs.Request(w.status), w.status); }
+                    catch (Exception ex) when (w.key == "virtualcam" && ObsClient.NoVirtualcam(ex)) { current = false; }
+                    if (current == w.target) { read[w.key] = current; continue; } // already there; OBS would answer "already active"
+                    obs.Request(w.target ? w.start : w.stop);
+                    applied.Add(w.key);
+                }
+                // OBS acknowledges Start/Stop before the output has changed: wait (bounded) for its state push, then ask
+                // OBS about any output that still hasn't settled, so the reply never carries the pre-command cache.
+                var settleBy = DateTime.UtcNow.AddMilliseconds(OutputsSettleMs);
+                foreach (var w in wanted.Where(x => applied.Contains(x.key)))
+                {
+                    while (CachedOutput(w.key) != w.target && DateTime.UtcNow < settleBy) System.Threading.Thread.Sleep(50);
+                    read[w.key] = CachedOutput(w.key) == w.target ? w.target : ObsClient.OutputActive(obs.Request(w.status), w.status);
+                }
+            }
+            catch (Exception ex) when (ex is ObsRequestException || ex is TimeoutException || ex is InvalidOperationException || ex is IOException)
+            {
+                return new ApiResponse { Code = 502, Json = OnUi(() => JsonConvert.SerializeObject(new { error = ex.Message, applied, obs = ObsStateWith(read) })) };
+            }
+            return ApiResponse.Ok(OnUi(() => JsonConvert.SerializeObject(new { applied, obs = ObsStateWith(read) })));
+        }
+
+        private const int OutputsSettleMs = 3000;
+        private bool CachedOutput(string key) => key == "streaming" ? obs.Streaming : key == "recording" ? obs.Recording : obs.Virtualcam;
+
+        /// <summary>The panel state with these outputs replaced by what OBS said after the commands.</summary>
+        private JObject ObsStateWith(Dictionary<string, bool> read)
+        {
+            var st = JObject.FromObject(ObsState());
+            foreach (var kv in read) st[kv.Key] = kv.Value;
+            return st;
         }
 
         private ApiResponse ApiVisibility(JObject b)

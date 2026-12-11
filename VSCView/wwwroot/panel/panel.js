@@ -27,7 +27,7 @@
     }
     const r = await fetch('/api/' + path, opt);
     const j = await r.json().catch(() => ({}));
-    if (!r.ok) { const e = new Error(j.error || r.statusText); e.status = r.status; throw e; }
+    if (!r.ok) { const e = new Error(j.error || r.statusText); e.status = r.status; e.body = j; throw e; }
     return j;
   }
 
@@ -398,6 +398,21 @@
           <button class="btn" type="button" data-act="obs-forget" ${o.hasPassword ? '' : 'hidden'}>Forget password</button>
         </div>
       </section>
+      <section class="card" aria-label="Outputs" id="obsOutputs">
+        <div class="row spread"><h2 class="label">Go live from here</h2><span class="small" id="obsOutNote"></span></div>
+        <div id="obsOutRows">${OBS_OUTPUTS.map(([key, label]) => `
+          <div class="row spread outrow"><span class="outname">${label}</span>
+            <span class="row"><span class="tag" id="obsOut-${key}">…</span>
+            <button class="btn small outbtn" type="button" data-act="obs-output" data-key="${key}" disabled>Start</button></span></div>`).join('')}
+          <div class="row spread outrow"><span class="outname"><b>All</b></span>
+            <button class="btn small outbtn" type="button" data-act="obs-output" data-key="all" disabled>Start all</button></div>
+        </div>
+        <div class="outconfirm" id="obsOutConfirm" role="alertdialog" aria-live="assertive" hidden>
+          <p id="obsOutConfirmText"></p>
+          <div class="row"><button class="btn primary small" type="button" data-act="obs-output-yes">Yes, start</button>
+            <button class="btn small" type="button" data-act="obs-output-no">Cancel</button></div>
+        </div>
+      </section>
       <div id="obsLinked" hidden>
         <div class="grid cols-2">
           <section class="card" aria-label="Add it for me">
@@ -432,6 +447,69 @@
       </section>`;
   }
 
+  // Output rows: [key in ObsState, row label, name used in the "already live" question].
+  const OBS_OUTPUTS = [['streaming', 'Stream', 'Streaming'], ['recording', 'Record', 'Recording'], ['virtualcam', 'Virtual cam', 'The virtual camera']];
+  let obsOutPending = null; // {body, text} waiting for the in-panel "start too?" answer
+  let obsOutBusy = false;
+  // key -> {target, until}: outputs we asked OBS to change. OBS answers Start/Stop before the output has changed
+  // (it goes through STARTING first), so the reply's state is stale; the button waits for the pushed state instead.
+  const obsOutWait = {};
+  const OBS_OUT_WAIT_MS = 10000;
+
+  function updateObsOutputsCard() {
+    const o = state?.obs;
+    if (!o || !$('#obsOutputs')) return;
+    const on = o.status === 'Connected';
+    const why = on ? '' : o.status === 'Connecting' ? 'Waiting for OBS to connect' : 'Connect to OBS above to use these';
+    $('#obsOutNote').textContent = why;
+    let active = 0;
+    for (const [key, label] of OBS_OUTPUTS) {
+      const w = obsOutWait[key];
+      if (w && (o[key] === w.target || Date.now() > w.until)) delete obsOutWait[key];
+      const wait = on && obsOutWait[key];
+      const live = on && !!o[key];
+      if (live) active++;
+      const tag = $('#obsOut-' + key);
+      tag.className = 'tag ' + (live ? (key === 'streaming' ? 'err' : 'ok') : '');
+      tag.textContent = !on ? 'OFFLINE' : wait ? (wait.target ? 'STARTING' : 'STOPPING') : live ? (key === 'streaming' ? 'LIVE' : key === 'recording' ? 'RECORDING' : 'ON') : 'OFF';
+      const b = $(`.outbtn[data-key="${key}"]`);
+      b.textContent = wait ? (wait.target ? 'Starting\u2026' : 'Stopping\u2026') : live ? 'Stop' : 'Start';
+      b.disabled = !on || obsOutBusy || !!wait;
+      b.title = why;
+      b.setAttribute('aria-label', `${wait ? (wait.target ? 'Starting' : 'Stopping') : live ? 'Stop' : 'Start'} ${label}${why ? ' (unavailable: ' + why + ')' : ''}`);
+    }
+    const all = $('.outbtn[data-key="all"]');
+    // "Stop all" whenever anything runs, so it is never a button that asks to start something else; the rows start single outputs.
+    all.textContent = active > 0 ? 'Stop all' : 'Start all';
+    all.disabled = !on || obsOutBusy || Object.keys(obsOutWait).length > 0;
+    all.title = why;
+    // A page re-render rebuilds the confirm's DOM (hidden), so its answer can never arrive: drop the question with it.
+    if (obsOutPending && $('#obsOutConfirm').hidden) obsOutPending = null;
+    // OBS gone: no push will ever settle these waits, so drop them now instead of freezing the rows for the 10 s cap.
+    if (!on) {
+      for (const k of Object.keys(obsOutWait)) delete obsOutWait[k];
+      if (obsOutPending) { obsOutPending = null; $('#obsOutConfirm').hidden = true; }
+    }
+  }
+
+  async function sendObsOutputs(body) {
+    obsOutBusy = true; updateObsOutputsCard();
+    try { const r = await api('obs/outputs', body); state.obs = r.obs; markObsOutWait(r.applied, body); toast('Sent to OBS'); }
+    catch (e) {
+      // A failure part-way still says what was applied and what OBS looks like now.
+      const b = e.body;
+      if (b?.obs) state.obs = b.obs;
+      if (b?.applied) markObsOutWait(b.applied, body);
+      const done = (b?.applied || []).map(k => OBS_OUTPUTS.find(x => x[0] === k)?.[1].toLowerCase()).filter(Boolean);
+      toast(done.length ? `${e.message} \u2014 already sent to OBS: ${done.join(', ')}` : e.message);
+    }
+    finally { obsOutBusy = false; updateObsOutputsCard(); }
+  }
+
+  function markObsOutWait(applied, body) {
+    for (const k of applied || []) if (k in body) obsOutWait[k] = { target: body[k], until: Date.now() + OBS_OUT_WAIT_MS };
+  }
+
   function obsTone(o) {
     switch (o.status) {
       case 'Connected': return ['ok', 'CONNECTED'];
@@ -464,6 +542,7 @@
     const errs = Object.entries(o.hotkeys?.errors || {});
     $('#hkNote').textContent = errs.length ? errs.map(([k, v]) => `${k === 'toggle' ? 'Hide/show' : 'Next controller'}: ${v}`).join(' · ') : 'Use a modifier such as Ctrl+Alt, or F13–F24. Backspace clears.';
 
+    updateObsOutputsCard();
     const linked = o.status === 'Connected';
     $('#obsLinked').hidden = !linked;
     // Scenes and sources rarely change: refresh every 30 s while this page is open (and on Refresh / after changes).
@@ -830,6 +909,37 @@
       if (!confirm('Forget the saved OBS password?')) return;
       try { const r = await api('obs/connect', { forgetPassword: true, enabled: false }); state.obs = r.obs; render(); toast('Password removed'); } catch (e) { toast(e.message); }
     },
+    'obs-output': async b => {
+      let o = state?.obs;
+      const key = b.dataset.key;
+      if (!o || o.status !== 'Connected' || obsOutBusy || (key === 'all' ? Object.keys(obsOutWait).length : obsOutWait[key])) return;
+      const keys = key === 'all' ? OBS_OUTPUTS.map(x => x[0]) : [key];
+      const target = key === 'all' ? !OBS_OUTPUTS.some(x => o[x[0]]) : !o[key];
+      const body = {};
+      for (const k of keys) body[k] = target;
+      if (target) {
+        // Before starting anything, catch up with changes made in OBS itself since the last poll.
+        obsOutBusy = true; updateObsOutputsCard();
+        try { state.obs = (await api('state')).obs; } catch (e) { toast(e.message); return; }
+        finally { obsOutBusy = false; updateObsOutputsCard(); }
+        o = state.obs;
+        if (o.status !== 'Connected' || (key !== 'all' && o[key])) return; // gone, or already started in OBS
+      }
+      // Starting something while another output is already running, or still starting, must never surprise.
+      const running = OBS_OUTPUTS.filter(x => (key === 'all' || x[0] !== key) && (o[x[0]] || obsOutWait[x[0]]?.target === true));
+      if (target && running.length) {
+        const names = running.map(x => x[2]);
+        const what = key === 'all' ? 'start the rest too' : `start ${OBS_OUTPUTS.find(x => x[0] === key)[1].toLowerCase()} too`;
+        const text = `${names.join(' and ')} ${names.length > 1 ? 'are' : 'is'} live \u2014 ${what}?`;
+        obsOutPending = { body };
+        $('#obsOutConfirmText').textContent = text;
+        $('#obsOutConfirm').hidden = false;
+        return;
+      }
+      return sendObsOutputs(body);
+    },
+    'obs-output-yes': () => { const p = obsOutPending; obsOutPending = null; $('#obsOutConfirm').hidden = true; if (p) return sendObsOutputs(p.body); },
+    'obs-output-no': () => { obsOutPending = null; $('#obsOutConfirm').hidden = true; },
     'obs-refresh': () => loadObsScenes(),
     'obs-add': async () => {
       const t = currentThemeInfo();
@@ -873,7 +983,8 @@
       e.preventDefault();
       const r = ACTIONS[b.dataset.act](b, e);
       // Calls that wait on the app (switching controller, loading a theme) show as busy until they finish.
-      if (r && typeof r.then === 'function' && b.tagName === 'BUTTON') {
+      // The OBS outputs card owns its buttons' disabled state (it renders it from OBS's state), so not there.
+      if (r && typeof r.then === 'function' && b.tagName === 'BUTTON' && !b.closest('#obsOutputs')) {
         b.disabled = true;
         r.finally(() => { b.disabled = false; });
       }
