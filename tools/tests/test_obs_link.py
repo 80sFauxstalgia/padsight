@@ -379,8 +379,11 @@ check('outputs: with a slow push the reply has the state read from OBS after the
       code == 200 and r.get('applied') == ['recording'] and r['obs'].get('recording') is True, (code, r.get('obs')))
 check('outputs: ... and OBS was asked (GetRecordStatus after StartRecord)',
       control('/state')['requests'][-2:] == ['StartRecord', 'GetRecordStatus'], control('/state')['requests'][-3:])
-control('/reset')
+control('/reset')   # the StartRecord push (due 5 s after it) is still pending here
 wait_for(lambda s: not s['recording'], 'reset after slow push', timeout=8)
+time.sleep(3)
+s = obs_state()
+check('mock: a push still pending at /reset never arrives after it (review r1 P2)', s['recording'] is False and control('/state')['recording'] is False, s)
 
 # Stop everything that runs; outputs that are already off are not asked again.
 control('/reset')

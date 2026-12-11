@@ -102,6 +102,16 @@ OUTPUTS = {  # request -> (state key, event, new value)
 }
 
 
+settling = {}  # output key -> its delayed *StateChanged task; a newer change or /reset cancels it
+
+
+def cancel_settle(*keys):
+    for k in keys or list(settling):
+        t = settling.pop(k, None)
+        if t:
+            t.cancel()
+
+
 async def settle_output(key, event, value):
     # Like OBS: Get*Status already says "active", but the *StateChanged event only follows after the STARTING step.
     await asyncio.sleep(state['settle_delay'])
@@ -117,7 +127,8 @@ def handle_request(rtype, data):
         if state[key] == value:
             return False, (500, 'The output is already %s.' % ('active' if value else 'inactive'))
         state[key] = value
-        asyncio.get_running_loop().create_task(settle_output(key, event, value))
+        cancel_settle(key)
+        settling[key] = asyncio.get_running_loop().create_task(settle_output(key, event, value))
         return True, {}
     if rtype == 'GetVirtualcamStatus':
         return True, {'outputActive': state['virtualcam']}
@@ -255,6 +266,7 @@ async def control_handler(reader, writer):
             except Exception:
                 pass
     elif u.path == '/reset':
+        cancel_settle()  # an event from before the reset must not arrive after it
         state.clear()
         state.update(copy.deepcopy(INITIAL))
         # Tell connected clients, so a PadSight that stays connected drops its cached output flags too.
@@ -265,9 +277,11 @@ async def control_handler(reader, writer):
         state['scene'] = q.get('name', state['scene'])
         await broadcast_event('CurrentProgramSceneChanged', {'sceneName': state['scene']}, 1 << 2)
     elif u.path == '/stream':
+        cancel_settle('streaming')
         state['streaming'] = q.get('on') == '1'
         await broadcast_event('StreamStateChanged', {'outputActive': state['streaming'], 'outputState': 'x'}, 1 << 6)
     elif u.path == '/record':
+        cancel_settle('recording')
         state['recording'] = q.get('on') == '1'
         await broadcast_event('RecordStateChanged', {'outputActive': state['recording'], 'outputState': 'x'}, 1 << 6)
     elif u.path == '/delay':
