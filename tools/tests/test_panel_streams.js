@@ -97,5 +97,20 @@ const T = (key, active) => ({ key, kind: key === 'main' ? 'main' : key.split(':'
   env.document.activeElement = null;
 }
 
+// ---------------------------------------------------------------- combination copies (finding: names can disappear)
+{
+  const withC = load('combosWith', {}), without = load('combosWithout', {});
+  const saved = JSON.parse('{"Weekend":["main"],"__proto__":["aitum:Kick"]}');   // as the app's JSON comes back
+  const a = withC({ Weekend: ['main'] }, '__proto__', ['main']);
+  check('saving a combination named __proto__ keeps it', JSON.stringify(a) === '{"Weekend":["main"],"__proto__":["main"]}', JSON.stringify(a));
+  const b = without(saved, 'Weekend');
+  check('deleting another combination keeps __proto__', JSON.stringify(b) === '{"__proto__":["aitum:Kick"]}', JSON.stringify(b));
+  const c = without(saved, '__proto__');
+  check('a combination named __proto__ can be deleted', JSON.stringify(c) === '{"Weekend":["main"]}', JSON.stringify(c));
+  const d = withC(saved, 'constructor', ['main']);
+  check('constructor and replacing an existing name work too', JSON.stringify(withC(d, 'Weekend', ['x'])) === '{"__proto__":["aitum:Kick"],"constructor":["main"],"Weekend":["x"]}', JSON.stringify(withC(d, 'Weekend', ['x'])));
+  check('the copies never change the saved object', JSON.stringify(saved) === '{"Weekend":["main"],"__proto__":["aitum:Kick"]}');
+}
+
 console.log('\n' + failures.length + ' failure(s)');
 process.exit(failures.length ? 1 : 0);

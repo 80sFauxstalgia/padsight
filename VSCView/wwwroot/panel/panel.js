@@ -738,6 +738,15 @@
     for (const ms of [800, 3000, 6000, 10000, 15000, 20000]) setTimeout(() => loadStreams(), ms);
   }
 
+  // Copies of the saved combinations as own properties only: a name the app allows, such as "__proto__", must neither
+  // vanish on save (Object.assign would call the inherited setter) nor on deleting another combination.
+  function combosWith(combos, name, keys) {
+    return Object.fromEntries([...Object.entries(combos || {}).filter(([n]) => n !== name), [name, keys]]);
+  }
+  function combosWithout(combos, name) {
+    return Object.fromEntries(Object.entries(combos || {}).filter(([n]) => n !== name));
+  }
+
   async function saveStreamPrefs(combos) {
     const targets = Object.assign({}, streams?.saved?.prefs || {});
     for (const row of $$('#streamList [data-skey]')) {
@@ -1131,16 +1140,14 @@
       const keys = $$('#streamList [data-ssel]:checked').map(x => x.dataset.ssel);
       if (!name) { toast('Give the combination a name'); return; }
       if (!keys.length) { toast('Tick the streams that belong in it'); return; }
-      await saveStreamPrefs(Object.assign({}, streams.saved.combos || {}, { [name]: keys }));
+      await saveStreamPrefs(combosWith(streams.saved.combos, name, keys));
       $('#comboName').value = '';
     },
     'confirm-yes': b => { if (Date.now() - confirmOpenedAt >= 300 && !b.hasAttribute('aria-disabled')) closeConfirm(true); },  // a double tap can't confirm
     'confirm-no': () => closeConfirm(false),
     'combo-del': async b => {
       if (!await askConfirm({ title: `Delete the combination "${b.dataset.name}"?`, items: [], note: 'The streams themselves stay as they are.', okText: 'Delete' })) return;
-      const combos = Object.assign({}, streams.saved.combos || {});
-      delete combos[b.dataset.name];
-      await saveStreamPrefs(combos);
+      await saveStreamPrefs(combosWithout(streams.saved.combos, b.dataset.name));
     },
     'toggle-hidden': async () => {
       try { const r = await api('visibility', { hidden: !state.obs.manualHidden }); state.obs = r.obs; updateObsLink(); toast(r.obs.manualHidden ? 'Overlay hidden in OBS' : 'Overlay showing again'); }

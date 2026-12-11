@@ -445,6 +445,9 @@ code, r = api('obs/streams/prefs', {'targets': {'main': {'label': 'Main', 'type'
 check('prefs saved', code == 200 and r['saved']['prefs']['main']['Type'] == 'Twitch' and r['saved']['combos']['Weekend'] == ['main', 'mrtmp:1001'], (code, r))
 code, r, t = streams()
 check('prefs come back with the stream list', r['saved']['prefs']['mrtmp:1001']['Label'] == 'Second', r['saved'])
+code, r = api('obs/streams/prefs', {'combos': {'__proto__': ['main'], 'constructor': ['mrtmp:1001'], 'Weekend': ['main']}})
+check('combinations named __proto__ and constructor are stored like any other', code == 200 and r['saved']['combos'].get('__proto__') == ['main']
+      and r['saved']['combos'].get('constructor') == ['mrtmp:1001'] and api('obs/streams')[1]['saved']['combos'].get('__proto__') == ['main'], (code, r))
 code, r = api('obs/streams/prefs', {'combos': {'<script>': ['main']}})
 check('odd combination names refused', code == 400, (code, r))
 code, r = api('obs/streams/prefs', {'combos': {'Empty': []}})
