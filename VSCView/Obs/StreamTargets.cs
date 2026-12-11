@@ -55,16 +55,17 @@ namespace VSCView.Obs
 
         /// <summary>
         /// One time budget per operation: each request gets at most what is left of it (and never more than 5 s), so a
-        /// request started just before the deadline can't run past it.
+        /// request started just before the deadline can't run past it. Every request is bound to the OBS connection
+        /// the operation began on (see ObsClient.ConnectionId): after a reconnect nothing more is sent.
         /// </summary>
-        private static JObject Req(ObsClient obs, DateTime deadline, string type, JObject data = null)
+        private static JObject Req(ObsClient obs, int conn, DateTime deadline, string type, JObject data = null)
         {
             double left = (deadline - DateTime.UtcNow).TotalMilliseconds;
             if (left < 1) throw new TimeoutException("No time left for " + type);
-            return obs.Request(type, data, (int)Math.Min(left, 5000));
+            return obs.Request(type, data, (int)Math.Min(left, 5000), conn);
         }
 
-        public static StreamDiscovery Discover(ObsClient obs, DateTime deadline)
+        public static StreamDiscovery Discover(ObsClient obs, int conn, DateTime deadline)
         {
             var d = new StreamDiscovery();
 
@@ -74,7 +75,7 @@ namespace VSCView.Obs
             string mainNote = null;
             try
             {
-                JObject st = Req(obs, deadline, "GetStreamStatus");
+                JObject st = Req(obs, conn, deadline, "GetStreamStatus");
                 mainActive = (bool?)st["outputActive"] ?? false;
                 if ((bool?)st["outputReconnecting"] ?? false) mainNote = "Reconnecting";
             }
@@ -86,7 +87,7 @@ namespace VSCView.Obs
             var activeOutputs = new HashSet<string>(StringComparer.Ordinal);
             try
             {
-                foreach (JObject o in (JArray)Req(obs, deadline, "GetOutputList")["outputs"] ?? new JArray())
+                foreach (JObject o in (JArray)Req(obs, conn, deadline, "GetOutputList")["outputs"] ?? new JArray())
                 {
                     string name = (string)o["outputName"];
                     if (!((bool?)o["outputActive"] ?? false) || name == null) continue;
@@ -101,7 +102,7 @@ namespace VSCView.Obs
             // obs-multi-rtmp: one start hotkey per target, "obs-multi-rtmp.start.<id>" (start_all has no dot).
             try
             {
-                var hotkeys = ((JArray)Req(obs, deadline, "GetHotkeyList")["hotkeys"] ?? new JArray()).Select(h => (string)h).Where(h => h != null).ToList();
+                var hotkeys = ((JArray)Req(obs, conn, deadline, "GetHotkeyList")["hotkeys"] ?? new JArray()).Select(h => (string)h).Where(h => h != null).ToList();
                 var ids = hotkeys.Where(h => h.StartsWith(MultiRtmpStart, StringComparison.Ordinal))
                     .Select(h => h.Substring(MultiRtmpStart.Length)).Where(IsSafeId).Distinct().ToList();
                 d.MultiRtmp = ids.Count > 0;
@@ -114,7 +115,7 @@ namespace VSCView.Obs
             // Aitum Multistream: answers its vendor request only when installed.
             try
             {
-                JObject r = Req(obs, deadline, "CallVendorRequest", new JObject { ["vendorName"] = AitumVendor, ["requestType"] = "get_outputs" });
+                JObject r = Req(obs, conn, deadline, "CallVendorRequest", new JObject { ["vendorName"] = AitumVendor, ["requestType"] = "get_outputs" });
                 JToken data = r["responseData"];
                 JArray outs = data as JArray ?? data?["outputs"] as JArray ?? (data as JObject)?.Properties().Select(p => p.Value).OfType<JArray>().FirstOrDefault();
                 d.Aitum = true;
@@ -201,7 +202,7 @@ namespace VSCView.Obs
         /// if it fails or doesn't go live in time, no plugin target is started. Stop: plugin targets first, then OBS's own
         /// stream. The caller holds the stream-operation lock, so a Stop never runs in the middle of a Start.
         /// </summary>
-        public static List<StreamResult> Run(ObsClient obs, StreamDiscovery d, bool start, IList<string> keys, DateTime deadline, int mainWaitMs = 15000)
+        public static List<StreamResult> Run(ObsClient obs, int conn, StreamDiscovery d, bool start, IList<string> keys, DateTime deadline, int mainWaitMs = 15000)
         {
             var byKey = new Dictionary<string, StreamTarget>();
             foreach (var t in d.Targets) if (!byKey.ContainsKey(t.Key)) byKey[t.Key] = t;
@@ -212,7 +213,7 @@ namespace VSCView.Obs
 
             if (start && main != null)
             {
-                StreamResult r = StartMain(obs, main, mainWaitMs, deadline);
+                StreamResult r = StartMain(obs, conn, main, mainWaitMs, deadline);
                 results.Add(r);
                 if (!r.Ok)
                 {
@@ -231,33 +232,35 @@ namespace VSCView.Obs
                     results.Add(new StreamResult { Key = t.Key, Ok = false, Message = start ? SkippedSlow : NotStoppedSlow });
                     continue;
                 }
-                StreamResult r = RunPlugin(obs, t, start, deadline);
+                StreamResult r = RunPlugin(obs, conn, t, start, deadline);
                 results.Add(r);
                 slow = r.TimedOut;
                 if (!slow) Thread.Sleep(150); // let each plugin settle; avoids a burst of simultaneous connects
             }
             // A stop always reaches OBS's own stream: a hung plugin request says nothing about OBS core, and a broadcast
             // the user asked to end must not stay live because of it.
-            if (!start && main != null) results.Add(StopMain(obs, main));
+            if (!start && main != null) results.Add(StopMain(obs, conn, main));
             return results;
         }
 
         public const string MayStillGoLive = "It may still go live, so watch OBS; stop it there or here if you don't want it.";
 
-        private static StreamResult StartMain(ObsClient obs, StreamTarget t, int waitMs, DateTime deadline)
+        private static StreamResult StartMain(ObsClient obs, int conn, StreamTarget t, int waitMs, DateTime deadline)
         {
             if (t.Active == true) return new StreamResult { Key = t.Key, Ok = true, Message = "Already live" };
             try
             {
-                Req(obs, deadline, "StartStream");
+                Req(obs, conn, deadline, "StartStream");
                 var end = DateTime.UtcNow.AddMilliseconds(waitMs);
                 if (end > deadline) end = deadline;
                 while (DateTime.UtcNow < end)
                 {
                     // Each status poll must answer before the wait ends: a "live" that arrives after it doesn't count.
+                    // StartStream was already sent, so a failed poll (a timeout, or the OBS connection changed) means
+                    // "not confirmed, may still go live", never "nothing was sent".
                     JObject st;
-                    try { st = Req(obs, end, "GetStreamStatus"); }
-                    catch (TimeoutException) { break; }
+                    try { st = Req(obs, conn, end, "GetStreamStatus"); }
+                    catch (Exception) { break; }
                     if ((bool?)st["outputActive"] == true) return new StreamResult { Key = t.Key, Ok = true, Message = "Live" };
                     Thread.Sleep(300);
                 }
@@ -274,14 +277,14 @@ namespace VSCView.Obs
 
         // Always asks OBS, even when the list said "off": the stream may be connecting, and a stop the user confirmed
         // must not be skipped on stale state. OBS answers OutputNotRunning (501) when it really is off.
-        private static StreamResult StopMain(ObsClient obs, StreamTarget t)
+        private static StreamResult StopMain(ObsClient obs, int conn, StreamTarget t)
         {
-            try { obs.Request("StopStream"); return new StreamResult { Key = t.Key, Ok = true, Message = "Stopping" }; }
+            try { obs.Request("StopStream", null, 5000, conn); return new StreamResult { Key = t.Key, Ok = true, Message = "Stopping" }; }
             catch (ObsRequestException ex) when (ex.Code == 501) { return new StreamResult { Key = t.Key, Ok = true, Notice = true, Message = "Already off" }; }
             catch (Exception ex) { return Failed(t, ex); }
         }
 
-        private static StreamResult RunPlugin(ObsClient obs, StreamTarget t, bool start, DateTime deadline)
+        private static StreamResult RunPlugin(ObsClient obs, int conn, StreamTarget t, bool start, DateTime deadline)
         {
             // Start skips what is already live. Stop is always sent: an output that is still connecting reads as off, and a
             // stop the user confirmed must not be skipped on that.
@@ -290,7 +293,7 @@ namespace VSCView.Obs
             {
                 if (t.Kind == "mrtmp")
                 {
-                    Req(obs, deadline, "TriggerHotkeyByName", new JObject { ["hotkeyName"] = (start ? MultiRtmpStart : MultiRtmpStop) + t.Name });
+                    Req(obs, conn, deadline, "TriggerHotkeyByName", new JObject { ["hotkeyName"] = (start ? MultiRtmpStart : MultiRtmpStop) + t.Name });
                     // The plugin skips targets that are disabled in its dock, and reports nothing back.
                     return new StreamResult
                     {
@@ -303,7 +306,7 @@ namespace VSCView.Obs
                     string refusal;
                     try
                     {
-                        JObject r = Req(obs, deadline, "CallVendorRequest", new JObject
+                        JObject r = Req(obs, conn, deadline, "CallVendorRequest", new JObject
                         {
                             ["vendorName"] = AitumVendor,
                             ["requestType"] = start ? "start_output" : "stop_output",

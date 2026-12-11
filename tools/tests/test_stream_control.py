@@ -16,13 +16,25 @@ ap.add_argument('--panel', default='http://127.0.0.1:47818')
 ap.add_argument('--settings', required=True)
 ap.add_argument('--mock-port', type=int, default=4456)
 ap.add_argument('--control', default='http://127.0.0.1:4466')
+ap.add_argument('--other-port', type=int, default=4457, help='a second mock: another OBS to switch to mid-action')
+ap.add_argument('--other-control', default='http://127.0.0.1:4467')
 a = ap.parse_args()
 KEY = json.load(open(a.settings, encoding='utf-8-sig'))['PanelKey']
 failures = []
 
 
+OMIT = object()   # pass as 'connection' to send an action without one
+
+
 def api(path, body=None):
     req = urllib.request.Request(a.panel + '/api/' + path, headers={'X-Panel-Key': KEY})
+    if path == 'obs/streams/action' and body is not None:
+        # Like the panel: an action carries the OBS connection its list came from (the current one, unless given).
+        body = dict(body)
+        if body.get('connection') is OMIT:
+            del body['connection']
+        elif 'connection' not in body:
+            body['connection'] = conn()
     if body is not None:
         req.data = json.dumps(body).encode()
         req.add_header('Content-Type', 'application/json')
@@ -33,9 +45,13 @@ def api(path, body=None):
         return e.code, json.loads(e.read() or b'{}')
 
 
-def control(path):
-    with urllib.request.urlopen(a.control + path, timeout=5) as r:
+def control(path, base=None):
+    with urllib.request.urlopen((base or a.control) + path, timeout=5) as r:
         return json.loads(r.read())
+
+
+def conn():
+    return api('state')[1]['obs'].get('connection')
 
 
 def check(name, ok, detail=''):
@@ -377,6 +393,51 @@ control('/delay')
 control('/startmode?m=ok')
 time.sleep(1)
 api('obs/streams/action', {'op': 'stop', 'targets': ['main'], 'confirm': True})
+
+# 7n. an action runs only on the OBS connection the user confirmed it for (review sol-t3-ps3-r1)
+control('/reset')
+control('/reset', a.other_control)
+wait_connected()
+code, r = api('obs/streams')
+check('the stream list names its OBS connection', code == 200 and isinstance(r.get('connection'), int) and r['connection'] == conn() and conn() > 0, (r.get('connection'), conn()))
+api('obs/streams/action', {'op': 'start', 'targets': ['main'], 'confirm': True})
+for name, value in [('without the connection', OMIT), ('with the connection as text', str(conn())), ('with a fractional connection', conn() + 0.5),
+                    ('with the connection as true', True), ('with connection 0', 0), ('with a negative connection', -1)]:
+    mark = len(calls())
+    code, r = api('obs/streams/action', {'op': 'stop', 'targets': ['main'], 'confirm': True, 'connection': value})
+    check('an action ' + name + ' is refused before anything is sent', code == 400 and calls()[mark:] == [], (code, r, calls()[mark:]))
+first = conn()
+api('obs/connect', {'enabled': True, 'host': '127.0.0.1', 'port': a.other_port, 'password': 'testpass'})
+check('switched to the other OBS', wait_connected() and conn() != first, (first, conn()))
+code, r = api('obs/streams/action', {'op': 'stop', 'targets': ['main'], 'confirm': True, 'connection': first})
+check('a stop confirmed on one OBS is refused after switching to another', code == 409, (code, r))
+check('and nothing reached the other OBS', control('/state', a.other_control)['calls'] == [], control('/state', a.other_control)['calls'])
+api('obs/connect', {'enabled': True, 'host': '127.0.0.1', 'port': a.mock_port, 'password': 'testpass'})
+wait_connected()
+api('obs/streams/action', {'op': 'stop', 'targets': ['main'], 'confirm': True})
+check('reconnecting to the same OBS is a new connection too', conn() not in (0, first), (first, conn()))
+# The switch happens while a start is waiting for OBS's stream to go live: nothing after it is sent anywhere.
+control('/reset')
+control('/reset', a.other_control)
+control('/startmode?m=slow&after=3')
+out = {}
+def do_start2():
+    out['start'] = api('obs/streams/action', {'op': 'start', 'targets': ['main', 'aitum:Kick', 'mrtmp:1001'], 'confirm': True})
+th = threading.Thread(target=do_start2)
+th.start()
+time.sleep(1.2)
+api('obs/connect', {'enabled': True, 'host': '127.0.0.1', 'port': a.other_port, 'password': 'testpass'})
+th.join()
+code, r = out['start']
+res = {x['key']: x for x in r.get('results', [])}
+check('a start interrupted by a switch of OBS reports main as not confirmed', code == 200 and res.get('main', {}).get('ok') is False and 'may still go live' in res['main']['message'], r)
+check('its plugin targets are not started', res.get('aitum:Kick', {}).get('ok') is False and res.get('mrtmp:1001', {}).get('ok') is False, r)
+check('no request of that start reached the other OBS', control('/state', a.other_control)['calls'] == [], control('/state', a.other_control)['calls'])
+check('and no plugin request reached the first OBS after the switch', calls() == ['StartStream:{}'], calls())
+api('obs/connect', {'enabled': True, 'host': '127.0.0.1', 'port': a.mock_port, 'password': 'testpass'})
+control('/reset')
+control('/startmode?m=ok')
+wait_connected()
 
 # 8. labels, types and combinations
 code, r = api('obs/streams/prefs', {'targets': {'main': {'label': 'Main', 'type': 'Twitch'}, 'mrtmp:1001': {'label': 'Second', 'type': 'YouTube'}},

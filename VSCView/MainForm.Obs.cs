@@ -112,6 +112,7 @@ namespace VSCView
                 scene = obs?.ProgramScene,
                 streaming = obs?.Streaming ?? false,
                 streamsVersion = obs?.StreamsVersion ?? 0,
+                connection = obs?.ConnectionId ?? 0,
                 recording = obs?.Recording ?? false,
                 visible = overlayHub?.Visible ?? true,
                 hiddenReason = HiddenReason(),
@@ -303,20 +304,24 @@ namespace VSCView
         private ApiResponse ApiObsStreams()
         {
             if (obs?.Status != ObsClient.ObsStatus.Connected) return ApiResponse.Error(409, "Link PadSight to OBS first");
-            StreamDiscovery d = StreamTargets.Discover(obs, DateTime.UtcNow.AddSeconds(20));
+            int conn = obs.ConnectionId; // the list belongs to this connection; actions confirmed from it must carry it
+            StreamDiscovery d = StreamTargets.Discover(obs, conn, DateTime.UtcNow.AddSeconds(20));
             return ApiResponse.Ok(JsonConvert.SerializeObject(new
             {
                 targets = d.Targets.Select(t => new { key = t.Key, kind = t.Kind, name = t.Name, active = t.Active, note = t.Note }),
                 multiRtmp = d.MultiRtmp, multiRtmpActive = d.MultiRtmpActive, aitum = d.Aitum,
                 outputListOk = d.OutputListOk, obsSlow = d.ObsSlow,
                 version = obs.StreamsVersion,
+                connection = conn,
                 saved = StreamPrefsView(),
             }));
         }
 
         /// <summary>
-        /// POST /api/obs/streams/action {op: "start"|"stop", targets: [keys], confirm: true}. Going live is public and stopping
-        /// ends a broadcast, so the call must carry confirm: true (the panel asks the user first). Server thread.
+        /// POST /api/obs/streams/action {op: "start"|"stop", targets: [keys], confirm: true, connection: n}. Going live is public
+        /// and stopping ends a broadcast, so the call must carry confirm: true (the panel asks the user first), and the
+        /// OBS connection the confirmed list came from: after a reconnect (or a switch to another OBS) nothing is sent.
+        /// Server thread.
         /// </summary>
         private ApiResponse ApiObsStreamAction(JObject b)
         {
@@ -326,6 +331,9 @@ namespace VSCView
             if (op != "start" && op != "stop") return ApiResponse.Error(400, "op must be start or stop");
             if (!(b["targets"] is JArray arr) || arr.Count == 0 || arr.Count > 50 || arr.Any(x => x.Type != JTokenType.String))
                 return ApiResponse.Error(400, "Choose at least one stream");
+            if (b["connection"]?.Type != JTokenType.Integer || (long)b["connection"] < 1 || (long)b["connection"] > int.MaxValue)
+                return ApiResponse.Error(400, "connection must be the OBS connection the streams were listed on");
+            int conn = (int)b["connection"];
             var keys = arr.Select(x => (string)x).Distinct().ToList();
             if (keys.Any(k => !StreamKeyRx.IsMatch(k))) return ApiResponse.Error(400, "Unknown stream key");
             // A Stop waits longer than the worst-case Start (a 45 s deadline for discovery and the plugin starts, plus at
@@ -337,8 +345,12 @@ namespace VSCView
             try
             {
                 // One deadline for the whole operation; a stop's own OBS stream is never skipped (see StreamTargets.Run).
+                // Rechecked inside the lock: the user confirmed these streams on one OBS connection, and the action runs on
+                // that one or not at all (every request below is bound to it too).
+                if (obs.Status != ObsClient.ObsStatus.Connected || obs.ConnectionId != conn)
+                    return ApiResponse.Error(409, "The OBS connection changed since you confirmed. Nothing was started or stopped; check the list and try again.");
                 DateTime deadline = DateTime.UtcNow.AddSeconds(op == "start" ? 45 : 60);
-                StreamDiscovery d = StreamTargets.Discover(obs, deadline); // fresh, inside the lock: the true state after any earlier action
+                StreamDiscovery d = StreamTargets.Discover(obs, conn, deadline); // fresh, inside the lock: the true state after any earlier action
                 var known = new HashSet<string>(d.Targets.Select(t => t.Key));
                 var unknown = keys.Where(k => !known.Contains(k)).ToList();
                 // A start refuses streams OBS doesn't list. A stop never refuses as a whole: it stops every stream OBS
@@ -347,7 +359,7 @@ namespace VSCView
                 if (unknown.Count > 0 && op == "start")
                     return ApiResponse.Error(400, (d.ObsSlow ? "OBS is slow to answer, so these streams couldn't be checked; nothing was started: "
                         : "OBS doesn't have these streams (any more): ") + string.Join(", ", unknown));
-                results.AddRange(StreamTargets.Run(obs, d, op == "start", keys.Where(known.Contains).ToList(), deadline));
+                results.AddRange(StreamTargets.Run(obs, conn, d, op == "start", keys.Where(known.Contains).ToList(), deadline));
                 results.AddRange(unknown.Select(k => new StreamResult
                 {
                     Key = k, Ok = false,

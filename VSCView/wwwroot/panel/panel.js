@@ -691,10 +691,13 @@
   async function streamAction(op, keys) {
     if (op === 'start' && startLocked()) return;   // a Stop is always allowed; the app runs it after any start
     if (!keys.length) { toast(op === 'start' ? 'Those streams are already live' : 'No streams to stop'); return; }
-    // Each item names its kind, so an Aitum output called "OBS stream" can't pass for OBS's own stream.
+    // The list shown comes from one OBS connection; the app runs the action on that connection or not at all.
+    const connection = streams.connection;
+    // Each item names its kind (OBS's own stream too, whatever its saved name), so an Aitum output called
+    // "OBS stream" can't pass for OBS's own stream, nor a renamed OBS stream for a plugin target.
     const items = keys.map(k => {
       const t = streams.targets.find(x => x.key === k);
-      return !t ? k : t.kind === 'main' ? streamLabel(t) : `${streamLabel(t)} (${KIND_LABEL[t.kind]})`;
+      return !t ? k : `${streamLabel(t)} (${t.kind === 'main' ? 'OBS’s own stream' : KIND_LABEL[t.kind]})`;
     });
     const ok = await askConfirm(op === 'start'
       ? { title: 'Start these streams?', items, note: 'This puts these streams live.', okText: 'Start now' }
@@ -706,7 +709,7 @@
     setNotice(null);
     renderStreams(true);
     try {
-      const r = await api('obs/streams/action', { op, targets: keys, confirm: true });
+      const r = await api('obs/streams/action', { op, targets: keys, confirm: true, connection });
       const bad = r.results.filter(x => !x.ok);
       toast(bad.length ? `${bad.length} didn’t ${op}` : r.results.map(x => `${streamNames([x.key])[0]}: ${x.message}`).join(' · '));
       // Failures and warnings ("OBS may still go live…") stay on screen while the list re-checks OBS.
