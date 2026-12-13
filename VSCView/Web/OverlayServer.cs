@@ -132,7 +132,7 @@ namespace VSCView.Web
 
                 if (path.StartsWith("/api/", StringComparison.Ordinal))
                 {
-                    HandleApi(stream, method, path, query, headers);
+                    HandleApi(client.Client, stream, method, path, query, headers);
                     return false;
                 }
 
@@ -234,13 +234,15 @@ namespace VSCView.Web
         }
 
         private const int MaxBody = 64 * 1024;
+        private const int MaxRejectedBodyDrain = 2 * MaxBody;
+        private const int RejectedBodyDrainTimeoutMs = 1000;
 
         /// <summary>
         /// /api/*: the Origin (when a browser sends one) must be this server, the key must match, and a POST must
         /// be JSON. A cross-site page can't set the key header or a JSON content type without a CORS preflight,
         /// which this server never answers, so the browser blocks it before anything runs.
         /// </summary>
-        private void HandleApi(Stream stream, string method, string path, string query, Dictionary<string, string> headers)
+        private void HandleApi(Socket socket, Stream stream, string method, string path, string query, Dictionary<string, string> headers)
         {
             ApiResponse res;
             if (headers.TryGetValue("origin", out string origin) && !IsLoopbackOrigin(origin))
@@ -260,6 +262,7 @@ namespace VSCView.Web
                     if (len < 0 || len > MaxBody)
                     {
                         WriteJson(stream, ApiResponse.Error(413, "Body too large"));
+                        FinishRejectedRequest(socket, stream);
                         return;
                     }
                     byte[] buf = new byte[len];
@@ -286,10 +289,30 @@ namespace VSCView.Web
             WriteJson(stream, res);
         }
 
+        private static void FinishRejectedRequest(Socket socket, Stream stream)
+        {
+            // Send the response and FIN before discarding unread input. Closing with input queued
+            // can reset the connection on Windows. Bound the discard so it cannot pin a handler.
+            socket.Shutdown(SocketShutdown.Send);
+            var elapsed = Stopwatch.StartNew();
+            var buffer = new byte[4096];
+            int remaining = MaxRejectedBodyDrain;
+            while (remaining > 0)
+            {
+                int timeout = RejectedBodyDrainTimeoutMs - (int)elapsed.ElapsedMilliseconds;
+                if (timeout <= 0) break;
+                stream.ReadTimeout = timeout;
+                int read = stream.Read(buffer, 0, Math.Min(buffer.Length, remaining));
+                if (read == 0) break;
+                remaining -= read;
+            }
+        }
+
         private static void WriteJson(Stream stream, ApiResponse res)
         {
             string reason = res.Code == 200 ? "OK" : res.Code == 401 ? "Unauthorized" : res.Code == 403 ? "Forbidden" :
-                            res.Code == 404 ? "Not Found" : res.Code >= 500 ? "Internal Server Error" : "Bad Request";
+                            res.Code == 404 ? "Not Found" : res.Code == 413 ? "Payload Too Large" :
+                            res.Code >= 500 ? "Internal Server Error" : "Bad Request";
             WriteSimple(stream, res.Code, reason, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(res.Json ?? "{}"));
         }
 
